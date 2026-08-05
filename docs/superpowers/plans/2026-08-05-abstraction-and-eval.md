@@ -52,6 +52,27 @@ Boundaries: every `deepstack/eval/*` module is pure computation and is unit-test
 - Consumes: nothing.
 - Produces: nothing importable. Guarantees `settings.cfr_iters == {0:1000, 1:1000, 2:1000, 3:2000}` after any test module finishes.
 
+> **Correction (recorded after implementation).** Steps 2-3 below, as
+> originally written, do not work — verified during review. Two problems:
+> (a) both modules collected zero `test_*` items, and pytest never calls
+> `setup_module` / `teardown_module` for a module that contributes no test,
+> so the teardown never fired; (b) pytest imports every module during
+> collection before running any test, so an import-time override is visible
+> to every earlier-running test — which is why
+> `test_cfr_iter_overrides::test_defaults_table_s3` failed while
+> `test_table_s3_actions` passed.
+>
+> What actually landed (commits `6e76a89..82c5e20`): a `tests/conftest.py`
+> plus a shared `tests/_cfr_settings_snapshot.py` capture the pristine
+> defaults once, before any test module is imported; each module applies its
+> lowered counts from `_apply_lowered_iters()`, called only from
+> `setup_module` (pytest) and from the top of its `if __name__ ==
+> '__main__':` block (direct run, which the modules' docstrings document);
+> `teardown_module` restores from the pristine snapshot; a collected test in
+> each module makes pytest fire the hooks. `conftest.py` needs its own
+> `sys.path` bootstrap or bare `venv/bin/pytest tests/` aborts collection.
+> Result: 254 passed, and the known-broken list drops from six to five.
+
 - [ ] **Step 1: Reproduce the failure**
 
 Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_resolve_position.py tests/test_table_s3_actions.py -q`
