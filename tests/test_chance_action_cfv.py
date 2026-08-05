@@ -35,23 +35,27 @@ from deepstack.solver.tree_builder import Node
 
 ITERS, SKIP = 100, 50
 
-_SAVED_CFR_ITERS = None
-_SAVED_CFR_SKIP_ITERS = None
+# Pristine defaults are captured by conftest.py via _cfr_settings_snapshot,
+# before any test module is imported. We import them here to restore in teardown.
+from tests._cfr_settings_snapshot import PRISTINE_CFR_ITERS, PRISTINE_CFR_SKIP_ITERS
+
+settings.cfr_iters[settings.TURN] = ITERS
+settings.cfr_skip_iters[settings.TURN] = SKIP
 
 
 def setup_module(_module):
-    global _SAVED_CFR_ITERS, _SAVED_CFR_SKIP_ITERS
-    _SAVED_CFR_ITERS = dict(settings.cfr_iters)
-    _SAVED_CFR_SKIP_ITERS = dict(settings.cfr_skip_iters)
+    # Ensure lowered values are set. Under pytest, this may re-set values
+    # that were restored by a prior module's teardown_module.
     settings.cfr_iters[settings.TURN] = ITERS
     settings.cfr_skip_iters[settings.TURN] = SKIP
 
 
 def teardown_module(_module):
+    # Restore to pristine defaults captured before any test module was imported.
     settings.cfr_iters.clear()
-    settings.cfr_iters.update(_SAVED_CFR_ITERS)
+    settings.cfr_iters.update(PRISTINE_CFR_ITERS)
     settings.cfr_skip_iters.clear()
-    settings.cfr_skip_iters.update(_SAVED_CFR_SKIP_ITERS)
+    settings.cfr_skip_iters.update(PRISTINE_CFR_SKIP_ITERS)
 
 RESULTS = []
 
