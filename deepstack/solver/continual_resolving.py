@@ -248,8 +248,18 @@ class ContinualResolving:
         if not street_changed:
             return 'none', None
 
-        warm_range = card_tools.normalize_range(
-            node.board, self.current_opponent_range_estimate)
+        # self.current_opponent_range_estimate is Resolving.get_opponent_range()
+        # from the previous street's solve: the CFR-D gadget's play_strategy,
+        # already a per-hand follow-through PROBABILITY in [0, 1] (not a
+        # distribution). Only the board mask changes across a street
+        # transition, so project onto the new board's valid hands and leave
+        # every surviving value at its original magnitude. Normalizing it to
+        # sum to 1 (the old card_tools.normalize_range call) is what silently
+        # destroyed the confidence information: it made every uniform-looking
+        # estimate collapse to the same ~1/n_valid scale regardless of whether
+        # the opponent was actually continuing with 5% or 95% of hands.
+        mask = card_tools.get_possible_hand_indexes(node.board)
+        warm_range = self.current_opponent_range_estimate * mask
 
         # Warm-start only triggers after a street change, so we are always
         # on flop/turn/river here.  Post-flop, P2 (BB) acts first in the round.

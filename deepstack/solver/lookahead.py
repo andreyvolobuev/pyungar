@@ -91,23 +91,6 @@ def _bucket_te_cache_put(key, item):
             _LOOKAHEAD_BUCKET_TE_CACHE.popitem(last=False)
 
 
-def _to_follow_through_units(range_estimate: torch.Tensor,
-                             board: Optional[torch.Tensor]) -> torch.Tensor:
-    """Rescale a range DISTRIBUTION onto the gadget's per-hand scale.
-
-    CFRDGadget.compute_opponent_range returns a per-hand follow-through
-    PROBABILITY, so "no information" is 1.0 for every valid hand and the
-    vector sums to the number of valid hands. The warm-start estimate arrives
-    normalized as a distribution (sums to 1). Multiplying by the valid-hand
-    count puts a uniform estimate at exactly 1.0 per hand; without it the
-    estimate is ~1/1176 of the gadget's scale and blending silently discards
-    it (Supplement, "Opponent range warm-start").
-    """
-    mask = card_tools.get_possible_hand_indexes(board)
-    n_valid = mask.sum().clamp(min=1.0)
-    return (range_estimate * n_valid).clamp(min=0.0, max=1.0) * mask
-
-
 class Lookahead:
     """Depth-limited lookahead solver using CFR on a public tree.
 
@@ -602,8 +585,6 @@ class Lookahead:
 
         warm_mode = getattr(self, '_warm_start_mode', 'none')
         warm_range = getattr(self, '_warm_start_range', None)
-        if warm_range is not None:
-            warm_range = _to_follow_through_units(warm_range, self.tree.board)
 
         if warm_mode == 'conservative' and self.gadget is not None and warm_range is not None:
             b = settings.warm_start_b

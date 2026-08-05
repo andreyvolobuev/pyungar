@@ -1,9 +1,33 @@
-"""The warm-start range must live on the gadget's scale, not the range's.
+"""The warm-start range must reach the gadget on its native scale.
 
-CFRDGadget.compute_opponent_range returns a per-hand follow-through
-probability: "always follow" is 1.0 per valid hand. The estimate handed to
-warm start is a distribution over hands (sums to 1, ~0.00085 per hand).
-Blending them unscaled made the estimate contribute nothing.
+Design history: CFRDGadget.compute_opponent_range returns a per-hand
+follow-through PROBABILITY ("always follow" = 1.0 per valid hand), and
+Resolving.get_opponent_range() returns exactly that vector -- the gadget's
+play_strategy, already in [0, 1] per-hand units, not a distribution.
+
+The first fix attempt rescaled the warm-start estimate inside
+Lookahead._compute (via a since-removed `_to_follow_through_units` helper).
+That could not work: ContinualResolving._get_warm_start had already
+destroyed the estimate's magnitude one step earlier by running it through
+card_tools.normalize_range, which renormalizes ANY input to sum to 1 over
+valid hands. For an estimate already in per-hand [0, 1] units, rescaling
+`normalize_range(r)` by the valid-hand count has mean exactly 1.0
+regardless of r's original scale (mean(r)/sum(r) x n_valid == 1) -- a
+"continues with 5% of hands" prior and a "continues with 95% of hands"
+prior both round-tripped to the same saturated ~1.0 vector.
+
+There is also a second, independent bug the first attempt never touched:
+turn/river re-solves route through the native C solver
+(deepstack/native/cfr_bridge.py), which reads `lookahead._warm_start_range`
+*directly* -- any rescale living only in Lookahead._compute (the Python
+path) never runs there.
+
+The real fix removes the normalize_range call at the source
+(ContinualResolving._get_warm_start): project the estimate onto the new
+board's mask (zero out newly-blocked hands) and leave every surviving
+value at its original magnitude. That fixes both problems at once -- the
+estimate arrives correctly scaled everywhere, including on the native path,
+with no separate native-side change required.
 """
 
 import os
@@ -15,55 +39,111 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from deepstack import settings
 from deepstack.cards import card_tools
-from deepstack.solver import lookahead
+from deepstack.settings import Players
+from deepstack.solver.continual_resolving import ContinualResolving
+from deepstack.solver.resolving import Resolving
+from deepstack.solver.tree_builder import Node
+
+HC = card_tools.HAND_COUNT
 
 
-def test_uniform_estimate_maps_to_always_follow():
-    board = card_tools.string_to_board('Kd8s3h')
-    mask = card_tools.get_possible_hand_indexes(board)
-    uniform = card_tools.get_uniform_range(board)
+def _bare_continual_resolving() -> ContinualResolving:
+    """A ContinualResolving instance without the expensive first-node solve.
 
-    scaled = lookahead._to_follow_through_units(uniform, board)
-
-    assert torch.allclose(scaled, mask, atol=1e-4), (
-        f'uniform estimate must become all-ones on valid hands, '
-        f'got max={scaled.max().item()}')
-
-
-def test_blocked_hands_stay_zero():
-    board = card_tools.string_to_board('Kd8s3h')
-    mask = card_tools.get_possible_hand_indexes(board)
-    uniform = card_tools.get_uniform_range(board)
-
-    scaled = lookahead._to_follow_through_units(uniform, board)
-
-    assert scaled[mask == 0].abs().max().item() == 0.0
-
-
-def test_concentrated_estimate_clamped_to_probability():
-    board = card_tools.string_to_board('Kd8s3h')
-    estimate = torch.zeros(card_tools.HAND_COUNT,
-                           dtype=settings.dtype, device=settings.device)
-    valid = torch.nonzero(
-        card_tools.get_possible_hand_indexes(board)).flatten()
-    estimate[valid[0]] = 1.0  # all mass on a single hand
-
-    scaled = lookahead._to_follow_through_units(estimate, board)
-
-    assert scaled.max().item() <= 1.0 + 1e-6
-    assert scaled[valid[0]].item() > 0.99
-
-
-def test_aggressive_warm_start_reconstructs_a_real_range():
-    """Regression: the reconstructed opponent range topped out at ~0.10.
-
-    Solved on the river so the test needs no neural network and stays fast.
+    _get_warm_start only reads self.last_node and
+    self.current_opponent_range_estimate, neither of which depends on
+    first_node_resolving, so handing in a dummy shared_first_node skips
+    _solve_first_node() (a full preflop resolve) entirely.
     """
-    from deepstack.solver.resolving import Resolving
-    from deepstack.solver.tree_builder import Node
-    from deepstack.settings import Players
+    dummy_cfvs = torch.zeros(HC, dtype=settings.dtype, device=settings.device)
+    return ContinualResolving(shared_first_node=(None, dummy_cfvs))
 
-    board = card_tools.string_to_board('Kd8s3h2c9d')
+
+def _flop_to_turn_nodes():
+    flop_board = card_tools.string_to_board('Kd8s3h')
+    turn_board = card_tools.string_to_board('Kd8s3h2c')
+
+    prior_node = Node()
+    prior_node.street = settings.FLOP
+    prior_node.board = flop_board
+
+    node = Node()
+    node.street = settings.TURN
+    node.board = turn_board
+    node.current_player = Players.P2
+
+    return prior_node, node, flop_board, turn_board
+
+
+def test_confidence_survives_handoff():
+    """A 5%-continue and a 95%-continue prior must stay distinguishable.
+
+    Regression for the design defect: card_tools.normalize_range
+    renormalizes any input to sum to 1 over valid hands, so two priors that
+    differ only in overall magnitude become indistinguishable after the
+    (old) handoff -- both landed at mean ~1.0 downstream.
+    """
+    cr = _bare_continual_resolving()
+    prior_node, node, flop_board, turn_board = _flop_to_turn_nodes()
+    flop_mask = card_tools.get_possible_hand_indexes(flop_board)
+    turn_mask = card_tools.get_possible_hand_indexes(turn_board)
+
+    cr.last_node = prior_node
+
+    cr.current_opponent_range_estimate = flop_mask * 0.05
+    _, warm_low = cr._get_warm_start(node)
+
+    cr.current_opponent_range_estimate = flop_mask * 0.95
+    _, warm_high = cr._get_warm_start(node)
+
+    valid = turn_mask.bool()
+    mean_low = warm_low[valid].mean().item()
+    mean_high = warm_high[valid].mean().item()
+
+    assert abs(mean_low - 0.05) < 1e-3, f'low prior corrupted: mean={mean_low}'
+    assert abs(mean_high - 0.95) < 1e-3, f'high prior corrupted: mean={mean_high}'
+    assert mean_high - mean_low > 0.5, (
+        f'priors collapsed together: low={mean_low}, high={mean_high}')
+
+
+def test_board_masking_preserves_magnitude():
+    """Newly-blocked hands go to zero; surviving hands keep their exact value."""
+    cr = _bare_continual_resolving()
+    prior_node, node, flop_board, turn_board = _flop_to_turn_nodes()
+    flop_mask = card_tools.get_possible_hand_indexes(flop_board)
+    turn_mask = card_tools.get_possible_hand_indexes(turn_board)
+
+    cr.last_node = prior_node
+
+    torch.manual_seed(0)
+    estimate = torch.rand(HC, dtype=settings.dtype, device=settings.device) * flop_mask
+    cr.current_opponent_range_estimate = estimate.clone()
+
+    _, warm = cr._get_warm_start(node)
+
+    newly_blocked = flop_mask.bool() & (~turn_mask.bool())
+    assert newly_blocked.any(), 'test setup must actually block some hands'
+    assert warm[newly_blocked].abs().max().item() == 0.0
+
+    surviving = turn_mask.bool()
+    assert torch.equal(warm[surviving], estimate[surviving]), (
+        'surviving hands must keep their original magnitude, not be renormalized')
+
+
+def _discriminating_river_estimate(board):
+    """Bimodal per-hand estimate: half the valid hands never continue (0.05),
+    half always continue (1.0). Deliberately far from uniform so compression
+    into a narrow band is easy to detect.
+    """
+    mask = card_tools.get_possible_hand_indexes(board)
+    valid = torch.nonzero(mask).flatten()
+    estimate = torch.zeros(HC, dtype=settings.dtype, device=settings.device)
+    estimate[valid[0::2]] = 0.05
+    estimate[valid[1::2]] = 1.0
+    return estimate
+
+
+def _river_node(board):
     node = Node()
     node.board = board
     node.street = settings.RIVER
@@ -71,17 +151,67 @@ def test_aggressive_warm_start_reconstructs_a_real_range():
     node.bets = torch.tensor([600.0, 600.0], dtype=settings.dtype,
                              device=settings.device)
     node.num_actions_this_round = 0
+    return node
+
+
+def test_aggressive_no_compression_on_discriminating_estimate():
+    """A discriminating estimate must not get crushed into [0.9, 1.0].
+
+    Regression: the old design's normalize+rescale round-trip made any
+    estimate arrive near-uniform at ~1.0/hand, so blending with b=0.9 forced
+    every hand's reconstructed range into [0.9, 1.0] regardless of the
+    estimate's actual shape (the pre-fix measurement: range [0.9000, 1.0]).
+    """
+    board = card_tools.string_to_board('Kd8s3h2c9d')
+    estimate = _discriminating_river_estimate(board)
+    node = _river_node(board)
 
     player_range = card_tools.get_uniform_range(board)
-    opponent_cfvs = torch.zeros(card_tools.HAND_COUNT,
-                                dtype=settings.dtype, device=settings.device)
+    opponent_cfvs = torch.zeros(HC, dtype=settings.dtype, device=settings.device)
 
     resolving = Resolving(force_hand_level=True, use_native=False)
     resolving.resolve(node, player_range, opponent_cfvs,
                       warm_start_mode='aggressive',
-                      warm_start_range=card_tools.get_uniform_range(board))
+                      warm_start_range=estimate)
 
     opponent_range = resolving.get_opponent_range()
-    assert opponent_range.max().item() > 0.5, (
-        f'opponent range collapsed to {opponent_range.max().item():.3f}; '
-        f'warm start is still being blended in distribution units')
+    assert opponent_range.min().item() < 0.5, (
+        f'opponent range floor is {opponent_range.min().item():.3f}; '
+        f'a discriminating estimate is being compressed into [0.9, 1.0]')
+
+
+def test_python_and_native_agree_on_aggressive_warm_start():
+    """Regression for Critical 1.
+
+    The native path (deepstack/native/cfr_bridge.py) reads
+    lookahead._warm_start_range directly, bypassing anything that lived only
+    in the Python _compute() path. Fixing the estimate at its source
+    (ContinualResolving._get_warm_start) means both solve paths consume the
+    same already-correct numbers, with no native-side change required.
+    Pre-fix measurement on this exact scenario: Python opp_range
+    max=1.000/sum=1019.6 vs native max=0.101/sum=57.1 -- wildly divergent.
+    """
+    board = card_tools.string_to_board('Kd8s3h2c9d')
+    estimate = _discriminating_river_estimate(board)
+
+    def solve(use_native: bool):
+        node = _river_node(board)
+        player_range = card_tools.get_uniform_range(board)
+        opponent_cfvs = torch.zeros(HC, dtype=settings.dtype, device=settings.device)
+
+        resolving = Resolving(force_hand_level=True, use_native=use_native)
+        resolving.resolve(node, player_range, opponent_cfvs,
+                          warm_start_mode='aggressive',
+                          warm_start_range=estimate.clone())
+        return resolving.get_opponent_range()
+
+    python_range = solve(use_native=False)
+    native_range = solve(use_native=True)
+
+    max_diff = (python_range - native_range).abs().max().item()
+    assert max_diff < 0.05, (
+        f'python and native opponent ranges diverge: max_diff={max_diff:.4f}, '
+        f'python[min={python_range.min().item():.3f}, '
+        f'max={python_range.max().item():.3f}], '
+        f'native[min={native_range.min().item():.3f}, '
+        f'max={native_range.max().item():.3f}]')
