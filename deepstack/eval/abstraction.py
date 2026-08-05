@@ -85,6 +85,42 @@ def board_coverage(board: torch.Tensor, bucket_count: int) -> dict:
     }
 
 
+def _pairwise_consistency(profiles: list, min_shared: int = 8) -> dict:
+    """Average Pearson correlation of bucket-index -> strength profiles.
+
+    Split out of cross_board_consistency (fix round 1) so the
+    pairing-and-threshold loop itself can be exercised directly, against
+    hand-built profile arrays with known NaN patterns, independent of real
+    boards/centroids. That independence matters twice over: it keeps working
+    across a re-fit of the bucketing scheme (which changes the real
+    n_pairs/mean_pearson numbers, but must not change this loop's own
+    counting/thresholding behavior), and a real-board fixture sparse enough
+    to realistically leave only one or two qualifying pairs cannot, by
+    itself, distinguish this loop from a broken variant that stops
+    enumerating after the first qualifying pair — both report the same
+    single correlation in that case.
+
+    A pair is only scored once at least ``min_shared`` buckets are populated
+    (non-NaN) on both boards — two buckets in common cannot say anything
+    about agreement.
+    """
+    import numpy as np
+
+    correlations = []
+    for i in range(len(profiles)):
+        for j in range(i + 1, len(profiles)):
+            a, b = profiles[i], profiles[j]
+            shared = ~(np.isnan(a) | np.isnan(b))
+            # Two buckets in common cannot say anything about agreement.
+            if shared.sum() >= min_shared:
+                correlations.append(float(np.corrcoef(a[shared], b[shared])[0, 1]))
+
+    return {
+        'mean_pearson': float(np.mean(correlations)) if correlations else float('nan'),
+        'n_pairs': len(correlations),
+    }
+
+
 def cross_board_consistency(boards: list, bucket_count: int) -> dict:
     """Does bucket b mean the same hand strength on every board?
 
@@ -95,7 +131,8 @@ def cross_board_consistency(boards: list, bucket_count: int) -> dict:
 
     Method (same as tests/test_bucketing_consistency.py): profile each board
     as bucket index -> mean hand strength of its members, then average the
-    Pearson correlation over every board pair on their shared buckets.
+    Pearson correlation over every board pair on their shared buckets (see
+    _pairwise_consistency for that second half).
     """
     import numpy as np
     from deepstack.cards import evaluator
@@ -111,16 +148,4 @@ def cross_board_consistency(boards: list, bucket_count: int) -> dict:
             profile[int(b)] = values[labels == b].mean()
         profiles.append(profile)
 
-    correlations = []
-    for i in range(len(profiles)):
-        for j in range(i + 1, len(profiles)):
-            a, b = profiles[i], profiles[j]
-            shared = ~(np.isnan(a) | np.isnan(b))
-            # Two buckets in common cannot say anything about agreement.
-            if shared.sum() >= 8:
-                correlations.append(float(np.corrcoef(a[shared], b[shared])[0, 1]))
-
-    return {
-        'mean_pearson': float(np.mean(correlations)) if correlations else float('nan'),
-        'n_pairs': len(correlations),
-    }
+    return _pairwise_consistency(profiles)
