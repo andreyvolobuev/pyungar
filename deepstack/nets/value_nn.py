@@ -1,0 +1,82 @@
+"""Wrapper for loading a trained DeepStack value network and running inference.
+
+Usage:
+    nn = ValueNn(street)   # loads the model for the given street
+    nn.get_value(inputs, output)  # fills output tensor with NN predictions
+"""
+
+import os
+import torch
+import torch.nn as nn
+
+from deepstack import settings
+from deepstack.nets import net_builder
+
+
+class ValueNn:
+    """Loads a trained value network and provides a simple inference API."""
+
+    def __init__(self, street: int, bucket_count: int = None,
+                 compile_net: bool = True):
+        """
+        Args:
+            street: which street this network evaluates
+                    (settings.FLOP, settings.TURN, settings.PREFLOP for aux).
+            bucket_count: override default bucket count
+                          (e.g. 169 for auxiliary preflop network).
+            compile_net: apply torch.compile for faster inference (CUDA/CPU).
+        """
+        self.street = street
+        self.bucket_count = bucket_count or settings.bucket_count
+
+        model_path = self._get_model_path(street)
+        if not os.path.exists(model_path):
+            raise FileNotFoundError(
+                f"No trained model found for street {street} at {model_path}. "
+                f"Train the model first using scripts/train.py.")
+
+        self.net: nn.Module = net_builder.build_net(self.bucket_count)
+        checkpoint = torch.load(model_path, map_location=settings.device,
+                                weights_only=True)
+        self.net.load_state_dict(checkpoint['model_state_dict'])
+        self.net.to(settings.device)
+        self.net.eval()
+
+        if compile_net and self._can_compile():
+            try:
+                self.net = torch.compile(self.net)
+            except Exception as e:
+                print(f"torch.compile unavailable, using eager mode: {e}")
+
+        info = {k: v for k, v in checkpoint.items() if k != 'model_state_dict'}
+        print(f"Loaded value network for street {street}: {info}")
+
+    @staticmethod
+    def _can_compile() -> bool:
+        if str(settings.device) == 'mps':
+            return False
+        if not hasattr(torch, 'compile'):
+            return False
+        return True
+
+    @staticmethod
+    def _get_model_path(street: int) -> str:
+        street_names = {
+            settings.PREFLOP: 'preflop',
+            settings.FLOP: 'flop',
+            settings.TURN: 'turn',
+            settings.RIVER: 'river',
+        }
+        name = street_names.get(street, f'street_{street}')
+        return os.path.join(settings.model_directory, f'{name}_value_net.pt')
+
+    @torch.no_grad()
+    def get_value(self, inputs: torch.Tensor, output: torch.Tensor):
+        """Run the network on a batch of inputs.
+
+        Args:
+            inputs: (batch, 2 * bucket_count + 1) — [P1_range, P2_range, pot]
+            output: (batch, 2 * bucket_count) — filled in-place with CFVs.
+        """
+        output.copy_(self.net(inputs))
+

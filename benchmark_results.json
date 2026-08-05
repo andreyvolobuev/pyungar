@@ -1,0 +1,59 @@
+{
+  "timestamp": "2026-03-28 17:04:35",
+  "system": {
+    "cpu_count": 16,
+    "mps_available": true
+  },
+  "target_counts": {
+    "turn": 100000,
+    "flop": 50000,
+    "aux": 1000000
+  },
+  "results": [
+    {
+      "street": "turn",
+      "device": "cpu",
+      "workers": 1,
+      "count": 2,
+      "batch_board_size": 1,
+      "elapsed_s": 398.43,
+      "sec_per_sample": 199.21
+    },
+    {
+      "street": "turn",
+      "device": "mps",
+      "workers": 1,
+      "count": 2,
+      "batch_board_size": 1,
+      "elapsed_s": 87.75,
+      "sec_per_sample": 43.87
+    },
+    {
+      "street": "turn",
+      "device": "cpu",
+      "workers": 4,
+      "count": 2,
+      "batch_board_size": 1,
+      "elapsed_s": 438.51,
+      "sec_per_sample": 219.25
+    },
+    {
+      "street": "turn",
+      "device": "cpu",
+      "workers": 8,
+      "count": 2,
+      "batch_board_size": 1,
+      "elapsed_s": 412.15,
+      "sec_per_sample": 206.07
+    },
+    {
+      "street": "turn",
+      "device": "cpu",
+      "workers": 12,
+      "count": 2,
+      "batch_board_size": 1,
+      "elapsed_s": 411.47,
+      "sec_per_sample": 205.74
+    }
+  ]
+}

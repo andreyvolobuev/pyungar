@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Gadget re-solving must work from BOTH seats.
+
+lookahead ranges are indexed by player id (0 = P1/SB, 1 = P2/BB), not by
+acting role. resolve() used to copy the re-solving player's range into
+ranges[0] unconditionally; whenever the bot re-solved as P2 (every BB
+postflop decision), its own range slot stayed zero and the CFR-D gadget
+overwrote slot 0, silently producing garbage strategies. Regression: after
+resolve(), the acting slot holds the (normalized) player range, the gadget
+populates the opponent slot, and the opponent's achieved CFVs are non-zero
+— for both seats and both backends.
+
+Usage:
+    cd deepstack_nlhe
+    python tests/test_resolve_position.py
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+os.environ.setdefault('DEEPSTACK_DEVICE', 'cpu')
+
+import torch
+
+from deepstack import settings
+from deepstack.cards import card_tools
+from deepstack.settings import Players
+from deepstack.solver.resolving import Resolving
+from deepstack.solver.tree_builder import Node
+
+settings.cfr_iters[settings.TURN] = 50
+settings.cfr_skip_iters[settings.TURN] = 25
+
+RESULTS = []
+
+
+def check(name, ok, extra=''):
+    RESULTS.append(ok)
+    print(('  PASS ' if ok else '  FAIL ') + name + ('  ' + extra if extra else ''))
+
+
+def probe(position, use_native):
+    node = Node()
+    node.board = card_tools.string_to_board('Ts6d8h2c')
+    node.street = settings.TURN
+    node.current_player = position
+    node.bets = [2000, 2000]
+    node.num_actions_this_round = 1 if position == Players.P1 else 0
+
+    our_range = card_tools.get_uniform_range(node.board)
+    bound = torch.full((card_tools.HAND_COUNT,), 50.0, dtype=settings.dtype,
+                       device=settings.device)
+
+    r = Resolving(force_hand_level=True, use_native=use_native)
+    res = r.resolve(node, our_range, bound)
+
+    acting = position - 1
+    tag = f'P{position} native={use_native}'
+    tree = r.lookahead.tree
+    check(f'{tag}: acting slot holds player range',
+          abs(float(tree.ranges[acting].sum()) - 1.0) < 1e-4,
+          f'sum={float(tree.ranges[acting].sum()):.4f}')
+    check(f'{tag}: gadget populated opponent slot',
+          float(tree.ranges[1 - acting].sum()) > 1.0,
+          f'sum={float(tree.ranges[1 - acting].sum()):.1f}')
+    check(f'{tag}: opponent CFVs non-zero',
+          float(res['achieved_cfvs'].abs().max()) > 1.0,
+          f'max={float(res["achieved_cfvs"].abs().max()):.1f}')
+
+
+if __name__ == '__main__':
+    for use_native in (False, True):
+        probe(Players.P1, use_native)
+        probe(Players.P2, use_native)
+    n_pass = sum(RESULTS)
+    print(f'\n{n_pass}/{len(RESULTS)} checks passed')
+    sys.exit(0 if n_pass == len(RESULTS) else 1)

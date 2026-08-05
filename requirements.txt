@@ -1,0 +1,12 @@
+torch>=2.0.0
+numpy>=1.24.0
+treys>=0.1.8
+scikit-learn>=1.3.0
+tqdm>=4.65.0
+
+# bot service (HTTP API)
+fastapi>=0.110
+uvicorn>=0.29
+pydantic>=2
+httpx>=0.27
+pytest>=8

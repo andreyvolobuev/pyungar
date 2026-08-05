@@ -1,0 +1,321 @@
+/* A plain online poker table. Green felt, white cards, three buttons. */
+
+:root {
+  --room:   #14201a;
+  --felt:   #1f6b45;
+  --rail:   #0d1712;
+  --line:   rgb(255 255 255 / 0.12);
+  --text:   #eef2ee;
+  --dim:    #9db0a5;
+  --gold:   #e8c46a;
+  --red:    #cf3b30;
+  --sans:   "Helvetica Neue", Arial, system-ui, sans-serif;
+}
+
+* { box-sizing: border-box; }
+
+/* An author `display` beats the [hidden] attribute's UA rule, and several
+ * elements here are flex or grid. Without this, nothing ever hides. */
+[hidden] { display: none !important; }
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  background: var(--room);
+  color: var(--text);
+  font-family: var(--sans);
+  display: flex;
+  flex-direction: column;
+}
+
+button { font: inherit; color: inherit; cursor: pointer; }
+
+/* --------------------------------------------------------------- topbar -- */
+
+.topbar {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.7rem 1.2rem;
+  background: var(--rail);
+  border-bottom: 1px solid var(--line);
+}
+
+.title { font-weight: 700; letter-spacing: 0.03em; }
+.score { margin-left: auto; font-variant-numeric: tabular-nums; color: var(--dim); }
+.score.up { color: #79d6a0; }
+.score.down { color: #e88b82; }
+
+.mini {
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 0.28rem 0.8rem;
+  font-size: 0.78rem;
+  color: var(--dim);
+}
+.mini:hover { color: var(--text); border-color: var(--dim); }
+
+/* ---------------------------------------------------------------- notice -- */
+
+.notice {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.6rem 1.2rem;
+  background: #47241f;
+  color: #f3c7c1;
+  font-size: 0.88rem;
+}
+.notice-actions { margin-left: auto; display: flex; gap: 0.4rem; }
+
+/* ----------------------------------------------------------------- room -- */
+
+.room {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1.4rem;
+  padding: 1.6rem 1rem 2rem;
+}
+
+.table {
+  position: relative;
+  width: min(46rem, 100%);
+  min-height: 27rem;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  gap: 1rem;
+  padding: 1.8rem 1.5rem;
+  border-radius: 14rem / 7rem;
+  background: radial-gradient(ellipse at 50% 45%, #2a7d52 0%, var(--felt) 55%, #175339 100%);
+  box-shadow: 0 0 0 0.7rem var(--rail), 0 0 0 0.78rem rgb(255 255 255 / 0.06),
+              0 26px 50px rgb(0 0 0 / 0.5);
+}
+
+/* --------------------------------------------------------------- player -- */
+
+.player {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+  position: relative;
+}
+
+.plate {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.45rem 1.05rem;
+  background: rgb(0 0 0 / 0.42);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+}
+.plate .name { font-weight: 700; font-size: 1rem; }
+.plate .pos {
+  font-size: 0.68rem;
+  letter-spacing: 0.08em;
+  color: var(--dim);
+  border: 1px solid var(--line);
+  border-radius: 3px;
+  padding: 0.05rem 0.32rem;
+}
+.plate .chips {
+  font-variant-numeric: tabular-nums;
+  color: var(--gold);
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.player.acting .plate { border-color: var(--gold); box-shadow: 0 0 0 2px rgb(232 196 106 / 0.25); }
+
+.dealer {
+  width: 1.5rem;
+  height: 1.5rem;
+  border-radius: 50%;
+  background: #f6f6f2;
+  color: #16181a;
+  font-size: 0.72rem;
+  font-weight: 800;
+  display: grid;
+  place-items: center;
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.5);
+}
+
+.wager {
+  min-height: 1.4rem;
+  font-size: 0.85rem;
+  font-variant-numeric: tabular-nums;
+  color: var(--gold);
+}
+.wager:not(:empty)::before {
+  content: "";
+  display: inline-block;
+  width: 0.6rem;
+  height: 0.6rem;
+  margin-right: 0.4rem;
+  border-radius: 50%;
+  background: var(--gold);
+  box-shadow: 0 0 0 2px rgb(0 0 0 / 0.3);
+  vertical-align: baseline;
+}
+
+/* --------------------------------------------------------------- middle -- */
+
+.middle { display: flex; flex-direction: column; align-items: center; gap: 0.7rem; }
+
+.pot {
+  padding: 0.3rem 1.1rem;
+  border-radius: 999px;
+  background: rgb(0 0 0 / 0.4);
+  border: 1px solid rgb(232 196 106 / 0.45);
+  font-size: 1.05rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--gold);
+  letter-spacing: 0.01em;
+}
+
+.board { display: flex; gap: 0.4rem; min-height: 5.1rem; }
+
+.say {
+  min-height: 1.4rem;
+  font-size: 0.92rem;
+  color: #eaf3ec;
+  text-align: center;
+}
+.say.big { font-size: 1.05rem; font-weight: 600; }
+
+/* ---------------------------------------------------------------- cards -- */
+
+.hand { display: flex; gap: 0.35rem; min-height: 5.1rem; }
+
+.card {
+  width: 3.55rem;
+  height: 5.05rem;
+  border-radius: 6px;
+  background: #fbfbf7;
+  color: #17181c;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+  box-shadow: 0 3px 8px rgb(0 0 0 / 0.45);
+  animation: deal 200ms ease-out backwards;
+}
+.card .rank { font-size: 1.7rem; font-weight: 700; letter-spacing: -0.02em; }
+.card .suit { font-size: 1.2rem; margin-top: 0.15rem; }
+.card.h, .card.d { color: var(--red); }
+
+.card.slot {
+  background: rgb(0 0 0 / 0.16);
+  border: 1px solid rgb(255 255 255 / 0.08);
+  box-shadow: none;
+  animation: none;
+}
+
+.card.down {
+  background:
+    repeating-linear-gradient(45deg, #8d2f2a 0 6px, #7b2723 6px 12px);
+  border: 2px solid #fbfbf7;
+}
+
+#bot-hole[data-peekable="1"] { cursor: pointer; }
+#bot-hole[data-peekable="1"]:hover .card.down { filter: brightness(1.18); }
+#bot-hole:focus-visible { outline: 2px solid var(--gold); outline-offset: 4px; }
+
+@keyframes deal { from { opacity: 0; transform: translateY(-10px); } }
+
+/* -------------------------------------------------------------- actions -- */
+
+.actions {
+  width: min(46rem, 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.8rem;
+}
+
+.bar { display: flex; gap: 0.6rem; flex-wrap: wrap; justify-content: center; }
+
+.act {
+  min-width: 8.5rem;
+  padding: 0.8rem 1.4rem;
+  border: none;
+  border-radius: 7px;
+  font-size: 0.95rem;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  background: #33403a;
+  color: var(--text);
+  box-shadow: 0 2px 0 rgb(0 0 0 / 0.4);
+}
+.act:hover:not(:disabled) { filter: brightness(1.15); }
+.act:disabled { opacity: 0.35; cursor: not-allowed; }
+.act:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+
+.act-fold  { background: #6d3630; }
+.act-call  { background: #2f6f4c; }
+.act-raise { background: #a8801f; color: #1c1608; }
+.act-deal  { background: var(--gold); color: #1c1608; }
+
+.sizing {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.quick { display: flex; gap: 0.35rem; }
+.quick button {
+  background: rgb(255 255 255 / 0.08);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  padding: 0.4rem 0.7rem;
+  font-size: 0.78rem;
+}
+.quick button:hover { background: rgb(255 255 255 / 0.16); }
+
+#slider { width: 11rem; accent-color: var(--gold); }
+
+.amount-field {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.8rem;
+  color: var(--dim);
+}
+#amount {
+  width: 6.5rem;
+  padding: 0.45rem 0.6rem;
+  background: rgb(0 0 0 / 0.35);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  color: var(--text);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.sizehint {
+  flex-basis: 100%;
+  text-align: center;
+  font-size: 0.8rem;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ----------------------------------------------------------- responsive -- */
+
+@media (max-width: 34rem) {
+  .table { border-radius: 3rem; min-height: 24rem; padding: 1.2rem 0.8rem; }
+  .card { width: 3rem; height: 4.3rem; }
+  .card .rank { font-size: 1.4rem; }
+  .act { min-width: 6.5rem; padding: 0.7rem 1rem; }
+}
+
+@media (prefers-reduced-motion: reduce) { .card { animation: none; } }

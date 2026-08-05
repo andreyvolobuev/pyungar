@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Heads-up vs DeepStack</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<div id="notice" class="notice" hidden>
+  <span id="notice-text"></span>
+  <span class="notice-actions">
+    <button id="notice-retry" class="mini" hidden>Retry</button>
+    <button id="notice-deal" class="mini" hidden>New hand</button>
+  </span>
+</div>
+
+<header class="topbar">
+  <span class="title">Heads-up</span>
+  <span class="score" id="score"></span>
+  <button id="new-match" class="mini">New game</button>
+</header>
+
+<main class="room">
+  <div class="table">
+
+    <div class="player player-bot">
+      <div class="plate">
+        <span class="name">Bot</span>
+        <span class="pos" id="bot-pos"></span>
+        <span class="chips" id="bot-stack">20 000</span>
+        <span class="dealer" id="bot-dealer" title="Dealer button">D</span>
+      </div>
+      <div class="hand" id="bot-hole" role="button" tabindex="0"
+           title="Click to see the bot's cards"></div>
+      <div class="wager" id="bot-wager"></div>
+    </div>
+
+    <div class="middle">
+      <div class="pot" id="pot" hidden></div>
+      <div class="board" id="board"></div>
+      <div class="say" id="say"></div>
+    </div>
+
+    <div class="player player-human">
+      <div class="wager" id="human-wager"></div>
+      <div class="hand" id="human-hole"></div>
+      <div class="plate">
+        <span class="name">You</span>
+        <span class="pos" id="human-pos"></span>
+        <span class="chips" id="human-stack">20 000</span>
+        <span class="dealer" id="human-dealer" title="Dealer button">D</span>
+      </div>
+    </div>
+
+  </div>
+
+  <div class="actions">
+    <div class="bar" id="bar">
+      <button class="act act-fold" data-act="fold">Fold</button>
+      <button class="act act-call" data-act="call">Call</button>
+      <button class="act act-raise" data-act="raise">Raise</button>
+    </div>
+    <div class="sizing" id="sizing" hidden>
+      <div class="quick" id="quick"></div>
+      <input type="range" id="slider" aria-label="Raise size">
+      <label class="amount-field">
+        <span id="amount-label">Raise to</span>
+        <input type="number" id="amount" aria-label="Raise to" inputmode="numeric">
+      </label>
+      <span class="sizehint" id="sizehint"></span>
+    </div>
+    <button class="act act-deal" id="deal">Deal</button>
+  </div>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
