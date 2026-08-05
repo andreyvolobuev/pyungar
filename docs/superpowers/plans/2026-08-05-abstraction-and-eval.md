@@ -2132,6 +2132,36 @@ git commit -m "feat(training): bucketize raw samples per mini-batch to lift the 
 
 The gate for retraining the turn network (spec step 5): the winning scheme from Task 7 must have a lower floor MAE than `baseline` without a material drop in cross-board consistency, the resulting validation loss must not be worse than 0.0383, and `scripts/run_battery.py --compare` must show no anchor regressing.
 
+## Scheme decision: `rank1000`, and the bucket count stays at 1000
+
+Settled by measurement during Task 6, before the bench ran. Across three
+independent board panels:
+
+| scheme | consistency | pairs comparable | buckets per board |
+|---|---|---|---|
+| current global | 0.9989 / 0.9995 / 0.9989 | 10/66, 7/45, 40/66 | 46-98 |
+| **`rank1000`** | **0.9888 / 0.9865 / 0.9920** | **all** | **1000** |
+| `balanced1000` | 0.9572 / 0.9652 / 0.9663 | all | 1000 |
+
+`rank1000` wins and, importantly, wins **without changing the bucket count**.
+The network input stays 2x1000+1 and the output 2x1000, so the architecture,
+the paper's 1000-cluster specification, and every trained checkpoint shape are
+untouched. It also drops a pipeline step: `rank_buckets` ranks hands within
+their own board by strength and needs no k-means centroids at all.
+
+Raising k to 4000-8000 was the alternative route to the same goal and is no
+longer needed. The `kNNNN` schemes remain available in the bench as a
+comparison, not as a plan. This also removes the original justification for
+Task 9's streaming dataset — the 188 GiB materialization wall only existed at
+k=4000. Task 9 still earns its place for a smaller reason: it makes swapping
+bucketing schemes free, where today each experiment costs a full
+re-materialization of 46.9 GiB over 2.1M samples, and it avoids holding
+41.6 + 46.9 GiB on disk at once.
+
+`balanced1000` is retained only as a documented negative result: it fills
+every bucket but places just 2.8-8.8% of hands on their nearest centroid,
+losing the centroid meaning it was supposed to preserve.
+
 **Both post-flop streets carry the same defect, and both must be re-bucketized.**
 Measured directly via the network's own input vector (non-zero slots of the
 bucket-range the value net receives, with `BucketConversion`'s cache cleared
