@@ -72,16 +72,18 @@ def test_last_full_raise_size_filters_sub_minimum_bets():
 def test_short_all_in_does_not_reopen_betting():
     """acted_since_last_full_raise prevents re-raising when opp_bet < stack.
 
-    After P1 bets 1200 (a 200-chip increment over their 1000, sub-minimum raise
-    because they have already acted), P2 has no legal raises. The acted gate
-    blocks all raises because P1 has no option to make a full counter-raise.
+    P1 raises to 1000, P2 raises to 1200 (a 200-chip increment, sub-minimum).
+    At P1's decision point, acted_since_last_full_raise=[True, True] (both players
+    have acted since the last full raise of 900). P1 cannot re-raise because betting
+    was not reopened.
 
-    This state (bets=[1000, 1200], acted=[True, False]) is not reachable through
-    hand_replay (which requires sub-minimum raises to be all-in), but IS reachable
-    through game_manager.apply_action (terminal front end), which doesn't enforce
-    a minimum-raise check — that is exactly why this task adds the fields.
+    This state (bets=[1000, 1200], acted=[True, True]) is reachable through
+    game_manager.apply_action (terminal front end), which accepts a raise amount
+    without enforcing a minimum-raise check — enabling the short non-all-in raise.
+    It is NOT reachable through hand_replay, which requires sub-minimum raises
+    to be all-in.
     """
-    # Node WITH acted=[True, False]: should have no raises
+    # Node WITH acted=[True, True]: should have no raises
     node_acted = DeepStackPlayer._build_node(
         board=[],
         bets=[1000, 1200],
@@ -89,7 +91,7 @@ def test_short_all_in_does_not_reopen_betting():
         current_player=Players.P1,
         num_actions_this_round=2,
         last_full_raise_size=900.0,
-        acted_since_last_full_raise=[True, False],
+        acted_since_last_full_raise=[True, True],
     )
     bets_acted = BetSizing().get_possible_bets(node_acted)
 
@@ -106,7 +108,7 @@ def test_short_all_in_does_not_reopen_betting():
 
     # Assert the acted gate discriminates
     assert bets_acted.numel() == 0, \
-        f"acted=[True, False] should block raises, got {sorted(bets_acted.tolist())}"
+        f"acted=[True, True] should block raises, got {sorted(bets_acted.tolist())}"
     assert bets_default.numel() > 0, \
         f"defaults should allow raises, got {bets_default.numel()}"
 
