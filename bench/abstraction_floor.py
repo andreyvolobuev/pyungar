@@ -23,6 +23,7 @@ both.
 
 import argparse
 import os
+import re
 import shutil
 import sys
 
@@ -76,9 +77,13 @@ def _activate(scheme_dir, bucket_count, mode=None, street=None):
     bucketer.reset_bucket_table_cache()
     # BucketConversion caches its matrices by (board_key, bucket_count) only,
     # NOT by scheme. Without this the second scheme silently reuses the
-    # first's matrices and every scheme scores identically — verified: the
-    # NN-input slot count came back 115/115/115 for three different schemes
-    # until this cache was cleared, then 115/1000/1000.
+    # first's matrices and every scheme scores identically. Measured by
+    # mutation (comment this line out and re-run Step 2b): the three
+    # schemes' non-zero slot counts collapse from the correct 115/1000/1000
+    # down to 115/115/115 — rank1000 and balanced1000 both silently reusing
+    # baseline's matrices. That is why this line exists; it is not
+    # redundant with reset_centroid_cache()/reset_bucket_table_cache()
+    # above, which clear a different cache entirely.
     bucket_conversion._BUCKET_CONVERSION_CACHE.clear()
 
     if mode == 'rank':
@@ -93,8 +98,45 @@ def _activate(scheme_dir, bucket_count, mode=None, street=None):
         bucketer.compute_buckets = _ORIGINAL_COMPUTE_BUCKETS
 
 
+_FIXED_SCHEMES = ('baseline', 'rank1000', 'balanced1000', 'canonical')
+_K_SCHEME_RE = re.compile(r'^k([0-9]+)$')
+
+
+def _validate_scheme(scheme):
+    """Raise SystemExit if `scheme` does not name a real scheme.
+
+    Called on every requested scheme up front, in main(), before --clean
+    touches the scratch directory, before samples are loaded, and before
+    the per-scheme loop starts — not lazily as each scheme is reached by
+    _prepare below. That laziness was the actual bug this closes:
+    `k = 1000 if scheme == 'canonical' else int(scheme[1:])` never checked
+    for the 'k' prefix, so 'j2000' silently became k=2000, 'K500' (wrong
+    case) became k=500, and a bare '2000' (typo for 'k2000') became k=0 —
+    accepted, scratch dir created, the full canonical-board featurization
+    run (minutes), and only then a crash inside _kmeanspp_init (IndexError:
+    index 0 is out of bounds for axis 0 with size 0). Validating everything
+    before the loop also means a typo in the LAST scheme of a sweep is
+    caught before the EARLIER ones pay for a fit, not after.
+    """
+    if scheme in _FIXED_SCHEMES:
+        return
+    m = _K_SCHEME_RE.match(scheme)
+    if not m or int(m.group(1)) <= 0:
+        raise SystemExit(
+            f"Unrecognized scheme '{scheme}'. Accepted forms: "
+            f"{', '.join(_FIXED_SCHEMES)}, or k<N> for a positive integer "
+            f"N (e.g. k2000). Got a name that either lacks the literal "
+            f"lowercase 'k' prefix or has a non-positive/non-numeric "
+            f"suffix.")
+
+
 def _prepare(scheme, street, street_name):
-    """-> (scheme_dir, bucket_count, mode). Fits centroids if needed."""
+    """-> (scheme_dir, bucket_count, mode). Fits centroids if needed.
+
+    Assumes `scheme` already passed `_validate_scheme` — main() validates
+    every requested scheme before this is ever called, so the `int(...)`
+    parse below cannot fail here.
+    """
     if scheme == 'baseline':
         return 'data/buckets/', 1000, None
     if scheme == 'rank1000':
@@ -131,6 +173,14 @@ def main():
     args = p.parse_args()
 
     street = _STREETS[args.street]
+    schemes = [s.strip() for s in args.schemes.split(',') if s.strip()]
+    # Validate ALL requested schemes before doing any work at all — before
+    # --clean deletes anything, before samples are loaded, and before the
+    # scheme loop below reaches even the first entry. See _validate_scheme
+    # for why lazy, per-scheme validation is not good enough.
+    for scheme in schemes:
+        _validate_scheme(scheme)
+
     if args.clean and os.path.isdir(_SCRATCH):
         shutil.rmtree(_SCRATCH)
 
@@ -146,10 +196,7 @@ def main():
     original_k = settings.bucket_count
     rows = []
     try:
-        for scheme in args.schemes.split(','):
-            scheme = scheme.strip()
-            if not scheme:
-                continue
+        for scheme in schemes:
             print(f'--- {scheme} ---')
             scheme_dir, k, mode = _prepare(scheme, street, args.street)
             _activate(scheme_dir, k, mode=mode, street=street)
