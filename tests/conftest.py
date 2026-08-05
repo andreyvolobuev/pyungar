@@ -6,6 +6,12 @@ before any test module's import-time modifications run.
 """
 
 import os
+import sys
+
+# Bootstrap sys.path for absolute imports, matching other test modules.
+# conftest.py is in the tests/ directory, so we need to add the parent
+# (repo root) to sys.path to allow `import tests.*` to work.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 # Set device to CPU before importing settings, matching test modules.
 # conftest.py is imported before any test module, so this ensures

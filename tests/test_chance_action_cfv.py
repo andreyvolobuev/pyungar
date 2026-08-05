@@ -39,15 +39,20 @@ ITERS, SKIP = 100, 50
 # before any test module is imported. We import them here to restore in teardown.
 from tests._cfr_settings_snapshot import PRISTINE_CFR_ITERS, PRISTINE_CFR_SKIP_ITERS
 
-settings.cfr_iters[settings.TURN] = ITERS
-settings.cfr_skip_iters[settings.TURN] = SKIP
+
+def _apply_lowered_iters():
+    """Apply lowered iteration counts for this module's performance optimization.
+
+    Called from setup_module (pytest) and __main__ (direct run).
+    NOT called at import time, to keep collection phase clean.
+    """
+    settings.cfr_iters[settings.TURN] = ITERS
+    settings.cfr_skip_iters[settings.TURN] = SKIP
 
 
 def setup_module(_module):
-    # Ensure lowered values are set. Under pytest, this may re-set values
-    # that were restored by a prior module's teardown_module.
-    settings.cfr_iters[settings.TURN] = ITERS
-    settings.cfr_skip_iters[settings.TURN] = SKIP
+    # Apply lowered values before pytest tests run.
+    _apply_lowered_iters()
 
 
 def teardown_module(_module):
@@ -141,6 +146,7 @@ def run_case(name, node, action_pick):
 
 
 if __name__ == '__main__':
+    _apply_lowered_iters()
     # case 1: we CALL a bet -> chance node directly after our action
     run_case('case1 call-closes', turn_node_facing_bet(),
              lambda acts: Actions.ccall)

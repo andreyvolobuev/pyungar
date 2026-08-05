@@ -36,15 +36,20 @@ from deepstack.solver.tree_builder import Node
 # before any test module is imported. We import them here to restore in teardown.
 from tests._cfr_settings_snapshot import PRISTINE_CFR_ITERS, PRISTINE_CFR_SKIP_ITERS
 
-settings.cfr_iters[settings.TURN] = 50
-settings.cfr_skip_iters[settings.TURN] = 25
+
+def _apply_lowered_iters():
+    """Apply lowered iteration counts for this module's performance optimization.
+
+    Called from setup_module (pytest) and __main__ (direct run).
+    NOT called at import time, to keep collection phase clean.
+    """
+    settings.cfr_iters[settings.TURN] = 50
+    settings.cfr_skip_iters[settings.TURN] = 25
 
 
 def setup_module(_module):
-    # Ensure lowered values are set. Under pytest, this may re-set values
-    # that were restored by a prior module's teardown_module.
-    settings.cfr_iters[settings.TURN] = 50
-    settings.cfr_skip_iters[settings.TURN] = 25
+    # Apply lowered values before pytest tests run.
+    _apply_lowered_iters()
 
 
 def teardown_module(_module):
@@ -97,6 +102,7 @@ def probe(position, use_native):
 
 
 if __name__ == '__main__':
+    _apply_lowered_iters()
     for use_native in (False, True):
         probe(Players.P1, use_native)
         probe(Players.P2, use_native)
