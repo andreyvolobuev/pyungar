@@ -2132,6 +2132,29 @@ git commit -m "feat(training): bucketize raw samples per mini-batch to lift the 
 
 The gate for retraining the turn network (spec step 5): the winning scheme from Task 7 must have a lower floor MAE than `baseline` without a material drop in cross-board consistency, the resulting validation loss must not be worse than 0.0383, and `scripts/run_battery.py --compare` must show no anchor regressing.
 
+**Both post-flop streets carry the same defect, and both must be re-bucketized.**
+Measured directly via the network's own input vector (non-zero slots of the
+bucket-range the value net receives, with `BucketConversion`'s cache cleared
+between schemes):
+
+| street | slots used of 1000 | max hands in one bucket | after `rank1000` |
+|---|---|---|---|
+| flop | 81, 100, 101, 81 | up to 65 | 1000, max 2 |
+| turn | 33, 55, 65, 65 | up to 84 | 1000, max 2 |
+| preflop (169 types) | 169 of 169 | 12 | already healthy, do not touch |
+
+The pre-flop auxiliary representation is fine by construction — 169 fixed hand
+types, all populated, and 12 is simply the combination count of an offsuit
+hand. Only flop and turn use the global k-means that fragments.
+
+The dependency runs turn buckets → turn network → flop play, and flop buckets
+→ flop network → pre-flop play, so the two fixes improve different streets.
+Turn is the expensive half and needs no new CFR at all (its 2.1M raw samples
+re-project in hours). Flop data is being regenerated anyway — the new turn
+network makes the old flop targets stale — so its re-bucketization rides along
+with that run at almost no extra cost, and flop is the weakest of the three
+networks today (0.098 against the paper's 0.034).
+
 Two follow-on cycles, each needing its own spec:
 
 1. **LBR.** Deferred deliberately: probing "how often does the bot fold to a bet of size s" requires querying hypothetical branches of a *stateful* continual re-solver, and how to clone the resolver for that is a design decision, not an implementation detail.
