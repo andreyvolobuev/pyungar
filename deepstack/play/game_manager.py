@@ -184,7 +184,9 @@ class HumanPlayer:
         self.hand_cards = list(hand)
 
     def act(self, board, bets, street, current_player,
-            num_actions_this_round: int = 0) -> dict:
+            num_actions_this_round: int = 0,
+            last_full_raise_size: float = None,
+            acted_since_last_full_raise: list = None) -> dict:
         hand_str = (card_tools.card_to_string(self.hand_cards[0]) + ' ' +
                     card_tools.card_to_string(self.hand_cards[1]))
         print(f'\n  Your hand: {hand_str}')
@@ -265,6 +267,11 @@ def run_hand(player1, player2, hand_number: int = 0,
             street=game.street,
             current_player=cp,
             num_actions_this_round=game.actions_this_street,
+            last_full_raise_size=game.last_full_raise_size,
+            acted_since_last_full_raise=[
+                game.acted_since_last_full_raise[Players.P1],
+                game.acted_since_last_full_raise[Players.P2],
+            ],
         )
 
         if verbose:

@@ -71,19 +71,49 @@ class DeepStackPlayer:
         self.hand_index = card_tools.hand_index(self.hand_cards[0], self.hand_cards[1])
         self.resolver.start_new_hand(position, self.hand_index)
 
-    def act(self, board: list, bets: list, street: int,
-            current_player: int,
-            num_actions_this_round: int = 0) -> dict:
-        assert current_player == self.position,             f"Not our turn: current_player={current_player}, position={self.position}"
+    @staticmethod
+    def _build_node(board: list, bets: list, street: int,
+                    current_player: int,
+                    num_actions_this_round: int = 0,
+                    last_full_raise_size: float = None,
+                    acted_since_last_full_raise: list = None) -> Node:
+        """Lookahead root for a public state.
 
+        The last two arguments carry no-limit raise legality. Leaving them at
+        the Node() defaults claims the pot is always reopened and the minimum
+        raise is always one big blind, which is wrong after a short all-in.
+        services/bot/engines.state_to_node builds the same node from a
+        replayed state; the two must not diverge.
+        """
         node = Node()
-        node.board = card_tools.canonicalize_board(torch.tensor(board, dtype=torch.long))
+        node.board = card_tools.canonicalize_board(
+            torch.tensor(board, dtype=torch.long))
         node.street = street
         node.current_player = current_player
-        node.bets = torch.tensor(bets, dtype=settings.dtype, device=settings.device)
+        node.bets = torch.tensor(bets, dtype=settings.dtype,
+                                 device=settings.device)
         node.terminal = False
         node.num_actions_this_round = int(num_actions_this_round)
+        node.last_full_raise_size = float(
+            settings.big_blind if last_full_raise_size is None
+            else last_full_raise_size)
+        node.acted_since_last_full_raise = (
+            [False, False] if acted_since_last_full_raise is None
+            else [bool(x) for x in acted_since_last_full_raise])
+        return node
 
+    def act(self, board: list, bets: list, street: int,
+            current_player: int,
+            num_actions_this_round: int = 0,
+            last_full_raise_size: float = None,
+            acted_since_last_full_raise: list = None) -> dict:
+        assert current_player == self.position, \
+            f"Not our turn: current_player={current_player}, position={self.position}"
+
+        node = self._build_node(board, bets, street, current_player,
+                                num_actions_this_round,
+                                last_full_raise_size,
+                                acted_since_last_full_raise)
         return self.resolver.compute_action(node)
 
 
