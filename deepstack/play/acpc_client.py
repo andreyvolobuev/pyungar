@@ -103,7 +103,14 @@ def compute_game_state(parsed: dict) -> dict:
     """From parsed MATCHSTATE, compute the current game state.
 
     Returns dict with: street, board, bets, current_player, our_player,
-    hand_finished, num_actions_this_round.
+    hand_finished, num_actions_this_round, last_full_raise_size,
+    acted_since_last_full_raise.
+
+    The last two are the no-limit raise-legality state, tracked exactly the
+    way game_manager.GameState does: a raise reopens betting only if it is at
+    least as large as the previous full raise, and a player who has already
+    acted since the last full raise may not re-raise a short all-in. Without
+    them the bot offers the dealer re-raises it will reject.
     """
     position = parsed['position']
 
@@ -125,6 +132,8 @@ def compute_game_state(parsed: dict) -> dict:
     acting_player = Players.P1
     hand_finished = False
     num_actions_this_round = 0
+    last_full_raise_size = float(settings.big_blind)
+    acted_since_last_full_raise = [False, False]  # index 0 = P1, 1 = P2
 
     # Reconstruct the state street-by-street.  In heads-up hold'em the dealer
     # acts first preflop, and the non-dealer acts first on all later streets.
@@ -133,6 +142,10 @@ def compute_game_state(parsed: dict) -> dict:
         street_actions_str = actions_by_street[st_idx] if st_idx < len(actions_by_street) else ''
         acting_player = Players.P1 if st_idx == settings.PREFLOP else Players.P2
         num_actions_this_round = 0
+        # Min-raise state resets each street, like tree_builder chance nodes
+        # and game_manager.deal_next_street.
+        last_full_raise_size = float(settings.big_blind)
+        acted_since_last_full_raise = [False, False]
 
         i = 0
         while i < len(street_actions_str):
@@ -145,6 +158,7 @@ def compute_game_state(parsed: dict) -> dict:
                     bet_p1 = bet_p2
                 else:
                     bet_p2 = bet_p1
+                acted_since_last_full_raise[acting_player - 1] = True
                 acting_player = 3 - acting_player
                 num_actions_this_round += 1
                 i += 1
@@ -153,10 +167,19 @@ def compute_game_state(parsed: dict) -> dict:
                 while j < len(street_actions_str) and street_actions_str[j].isdigit():
                     j += 1
                 amount = int(street_actions_str[i+1:j])
+                # ACPC 'rN' is a raise TO N total chips, so the raise SIZE is
+                # measured against what the opponent has already committed.
+                opponent_bet = bet_p2 if acting_player == Players.P1 else bet_p1
+                raise_size = amount - opponent_bet
                 if acting_player == Players.P1:
                     bet_p1 = amount
                 else:
                     bet_p2 = amount
+                if raise_size >= max(last_full_raise_size, settings.big_blind):
+                    # A full raise reopens betting for everyone.
+                    last_full_raise_size = raise_size
+                    acted_since_last_full_raise = [False, False]
+                acted_since_last_full_raise[acting_player - 1] = True
                 acting_player = 3 - acting_player
                 num_actions_this_round += 1
                 i = j
@@ -174,6 +197,8 @@ def compute_game_state(parsed: dict) -> dict:
         'our_player': our_player,
         'hand_finished': hand_finished,
         'num_actions_this_round': num_actions_this_round,
+        'last_full_raise_size': last_full_raise_size,
+        'acted_since_last_full_raise': acted_since_last_full_raise,
     }
 
 
@@ -260,7 +285,10 @@ class ACPCClient:
                     bets=state['bets'],
                     street=state['street'],
                     current_player=state['our_player'],
-                    num_actions_this_round=state['num_actions_this_round'])
+                    num_actions_this_round=state['num_actions_this_round'],
+                    last_full_raise_size=state['last_full_raise_size'],
+                    acted_since_last_full_raise=state[
+                        'acted_since_last_full_raise'])
 
                 acpc_action = action_to_acpc(action)
                 response = f'{msg}:{acpc_action}'
