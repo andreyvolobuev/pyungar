@@ -28,11 +28,34 @@ from deepstack.cards import card_tools
 from deepstack.settings import Players
 from deepstack.solver.resolving import Resolving
 from deepstack.solver.tree_builder import Node
+# Lowered for speed — this module only checks position bookkeeping, not
+# convergence. pytest imports every test module into ONE process, so the
+# override must be undone in teardown_module or it poisons every module
+# collected afterwards (that is what broke test_table_s3_actions).
+_SAVED_CFR_ITERS = None
+_SAVED_CFR_SKIP_ITERS = None
 
-settings.cfr_iters[settings.TURN] = 50
-settings.cfr_skip_iters[settings.TURN] = 25
+
+def setup_module(_module):
+    global _SAVED_CFR_ITERS, _SAVED_CFR_SKIP_ITERS
+    _SAVED_CFR_ITERS = dict(settings.cfr_iters)
+    _SAVED_CFR_SKIP_ITERS = dict(settings.cfr_skip_iters)
+    settings.cfr_iters[settings.TURN] = 50
+    settings.cfr_skip_iters[settings.TURN] = 25
+
+
+def teardown_module(_module):
+    settings.cfr_iters.clear()
+    settings.cfr_iters.update(_SAVED_CFR_ITERS)
+    settings.cfr_skip_iters.clear()
+    settings.cfr_skip_iters.update(_SAVED_CFR_SKIP_ITERS)
 
 RESULTS = []
+
+
+def test_settings_restored():
+    """Dummy test to ensure teardown_module is called by pytest."""
+    pass
 
 
 def check(name, ok, extra=''):

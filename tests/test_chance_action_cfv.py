@@ -34,10 +34,31 @@ from deepstack.solver.resolving import Resolving
 from deepstack.solver.tree_builder import Node
 
 ITERS, SKIP = 100, 50
-settings.cfr_iters[settings.TURN] = ITERS
-settings.cfr_skip_iters[settings.TURN] = SKIP
+
+_SAVED_CFR_ITERS = None
+_SAVED_CFR_SKIP_ITERS = None
+
+
+def setup_module(_module):
+    global _SAVED_CFR_ITERS, _SAVED_CFR_SKIP_ITERS
+    _SAVED_CFR_ITERS = dict(settings.cfr_iters)
+    _SAVED_CFR_SKIP_ITERS = dict(settings.cfr_skip_iters)
+    settings.cfr_iters[settings.TURN] = ITERS
+    settings.cfr_skip_iters[settings.TURN] = SKIP
+
+
+def teardown_module(_module):
+    settings.cfr_iters.clear()
+    settings.cfr_iters.update(_SAVED_CFR_ITERS)
+    settings.cfr_skip_iters.clear()
+    settings.cfr_skip_iters.update(_SAVED_CFR_SKIP_ITERS)
 
 RESULTS = []
+
+
+def test_settings_restored():
+    """Dummy test to ensure teardown_module is called by pytest."""
+    pass
 
 
 def check(name, ok, extra=''):
