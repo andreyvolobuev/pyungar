@@ -184,6 +184,12 @@ data_directory = 'data/'
 model_directory = 'data/models/'
 train_data_directory = 'data/train_samples/'
 bucket_directory = 'data/buckets/'
+# Where the FROZEN validation-basename lists live ({street}_valid_basenames.txt,
+# committed to the repo). They — not any {street}_valid_*.raw.pt glob — define
+# the held-out split; see data_generation.resolve_raw_split. Kept in sync by
+# hand with deepstack/training/make_valid_split.py's --list-dir default, which
+# stays a literal because that script is runnable standalone.
+valid_basenames_directory = 'data/turn_work/'
 cache_directory = 'data/cache/'  # derived artifacts (safe to delete)
 
 # ---------------------------------------------------------------------------

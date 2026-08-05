@@ -38,6 +38,8 @@ import time
 import itertools
 import random
 import multiprocessing as mp
+from typing import NamedTuple
+
 import torch
 import numpy as np
 from tqdm import tqdm
@@ -101,10 +103,131 @@ def count_existing_raw_samples(save_prefix: str) -> int:
     return total
 
 
+def iter_raw_files(paths):
+    """Yield (path, dict) for an explicit list of raw batch files, in order."""
+    for path in paths:
+        yield path, torch.load(path, weights_only=True)
+
+
 def iter_raw_batches(save_prefix: str):
     """Yield (path, dict) for each raw batch file under a prefix, in order."""
-    for path in sorted(glob.glob(save_prefix + '_*.raw.pt')):
-        yield path, torch.load(path, weights_only=True)
+    yield from iter_raw_files(sorted(glob.glob(save_prefix + '_*.raw.pt')))
+
+
+# ---------------------------------------------------------------------------
+# Train / valid split over the RAW files.
+#
+# There are no ``{street}_valid_*.raw.pt`` files and the pipeline never creates
+# any: generation writes everything as ``{street}_train_*`` (one file per board
+# for scripts/gen_turns_queue.py, numbered chunks for the older batched
+# generator). The validation set is held out one step LATER, by
+# deepstack/training/make_valid_split.py, which RENAMES the BUCKETIZED triples
+# (.inputs/.targets/.mask) whose basenames are listed in the committed frozen
+# file data/turn_work/{street}_valid_basenames.txt.
+#
+# So any tool that wants "the validation raw samples" has to reproduce that
+# same basename match against the train files — globbing {street}_valid_*.raw.pt
+# finds nothing on a correct corpus. This helper is that one match, shared by
+# bench/abstraction_floor.py, deepstack/training/train.py (--raw) and
+# scripts/inventory_raw.py so they cannot disagree about what "valid" means.
+# ---------------------------------------------------------------------------
+
+
+class RawSplit(NamedTuple):
+    """Resolved raw train/valid file lists plus how they were resolved.
+
+    ``train``/``valid`` are sorted absolute-or-relative paths as globbed.
+    The remaining fields exist so callers can report (never silently swallow)
+    the two degenerate cases: no frozen list at all, and listed basenames that
+    have no raw file.
+    """
+
+    train: list
+    valid: list
+    frozen_list_path: str
+    listed: int          # basenames in the frozen list (0 when it is absent)
+    missing: int         # listed basenames with no matching raw file
+    legacy_valid: int    # {street}_valid_*.raw.pt actually present on disk
+
+    @property
+    def has_frozen_list(self) -> bool:
+        return self.listed > 0 or os.path.exists(self.frozen_list_path)
+
+    def describe(self) -> str:
+        """One line (or three) saying exactly how this split was resolved."""
+        if not self.has_frozen_list:
+            return (f'no frozen valid list at {self.frozen_list_path} — '
+                    f'treating all {len(self.train)} raw files as TRAIN, '
+                    f'validation split is empty')
+        lines = [f'split from {self.frozen_list_path}: {len(self.train)} train '
+                 f'/ {len(self.valid)} valid raw files '
+                 f'({self.listed} basenames listed)']
+        if self.missing:
+            lines.append(f'  {self.missing} listed basename(s) have no raw file '
+                         f'(expected while the corpus is partially restored)')
+        if self.legacy_valid:
+            lines.append(f'  {self.legacy_valid} legacy {{street}}_valid_*.raw.pt '
+                         f'file(s) found on disk and INCLUDED in valid — the '
+                         f'valid set is then not exactly the frozen list, so '
+                         f'numbers are not comparable to runs without them')
+        return '\n'.join(lines)
+
+
+def frozen_valid_list_path(street_name: str, list_dir: str = None) -> str:
+    """Path of the committed frozen validation-basename list for a street."""
+    if list_dir is None:
+        list_dir = settings.valid_basenames_directory
+    return os.path.join(list_dir, f'{street_name}_valid_basenames.txt')
+
+
+def resolve_raw_split(data_dir: str, street_name: str,
+                      list_dir: str = None) -> RawSplit:
+    """Split ``{street}_train_*.raw.pt`` into (train, valid) by frozen basenames.
+
+    Mirrors make_valid_split.py exactly: a raw file belongs to the validation
+    split when its basename stem — the filename with the ``{street}_train_``
+    prefix and the ``.raw.pt`` suffix removed — appears verbatim in the frozen
+    list. Exact stem matching is deliberate: it is what make_valid_split does
+    to the bucketized triples, so this reports the split that really exists on
+    disk (including, for a board whose stem is listed but that also has extra
+    pass files ``{stem}_1.raw.pt``, the resulting genuine train/valid board
+    overlap — which scripts/inventory_raw.py is there to surface).
+
+    Missing frozen list -> everything is train and ``valid`` is empty; callers
+    must report that (see ``RawSplit.describe``) rather than silently training
+    or benching against nothing.
+    """
+    frozen_path = frozen_valid_list_path(street_name, list_dir)
+    train_files = sorted(glob.glob(
+        os.path.join(data_dir, f'{street_name}_train_*.raw.pt')))
+    # Legacy corpora may still have real {street}_valid_*.raw.pt files. Keep
+    # them (dropping data silently is its own trap) but count them so the
+    # caller can say the valid set is no longer exactly the frozen list.
+    legacy_valid = sorted(glob.glob(
+        os.path.join(data_dir, f'{street_name}_valid_*.raw.pt')))
+
+    if not os.path.exists(frozen_path):
+        return RawSplit(train=train_files, valid=list(legacy_valid),
+                        frozen_list_path=frozen_path, listed=0, missing=0,
+                        legacy_valid=len(legacy_valid))
+
+    with open(frozen_path) as handle:
+        listed = {line.strip() for line in handle if line.strip()}
+
+    prefix = f'{street_name}_train_'
+    train, valid, matched = [], list(legacy_valid), set()
+    for path in train_files:
+        stem = os.path.basename(path)[len(prefix):-len('.raw.pt')]
+        if stem in listed:
+            valid.append(path)
+            matched.add(stem)
+        else:
+            train.append(path)
+
+    return RawSplit(train=train, valid=sorted(valid),
+                    frozen_list_path=frozen_path, listed=len(listed),
+                    missing=len(listed - matched),
+                    legacy_valid=len(legacy_valid))
 
 
 def _bucketize_one_file(path: str, bucket_count: int, force: bool = False,

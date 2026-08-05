@@ -187,16 +187,30 @@ def train(street: int, data_dir: str = settings.train_data_directory,
             data_dir, street_name, torch.device('cpu'), require_valid=validate)
 
     if use_raw:
+        from deepstack.datagen.data_generation import resolve_raw_split
         from deepstack.training.raw_dataset import RawBucketDataset
         train_prefix = os.path.join(data_dir, f'{street_name}_train')
-        valid_prefix = os.path.join(data_dir, f'{street_name}_valid')
+        # The split is the FROZEN basename list applied to the
+        # {street}_train_*.raw.pt files — generation never writes
+        # {street}_valid_*.raw.pt, so globbing for them found nothing and
+        # --raw with validation died on a correctly restored corpus.
+        split = resolve_raw_split(data_dir, street_name)
+        print(split.describe())
         if validate:
-            train_source = RawBucketDataset(train_prefix, bc, device)
-            valid_source = RawBucketDataset(valid_prefix, bc, device)
+            if not split.valid:
+                raise FileNotFoundError(
+                    f'No validation raw samples resolved for {street_name}: '
+                    f'{split.describe()}. Restore the raw corpus (or pass '
+                    f'validate=False / --no-valid to train without held-out '
+                    f'validation).')
+            train_source = RawBucketDataset(train_prefix, bc, device,
+                                            files=split.train)
+            valid_source = RawBucketDataset(train_prefix, bc, device,
+                                            files=split.valid)
             print(f'Streaming raw samples: {len(train_source)} train, '
                   f'{len(valid_source)} valid (bucketized per mini-batch)')
         else:
-            # Bootstrap: fold any valid raws into training instead of
+            # Bootstrap: fold the held-out raws into training instead of
             # holding them out — mirrors load_data(require_valid=False) for
             # the non-streaming path. Must NOT construct a separate
             # valid_source here: a valid split existing on disk (the normal
@@ -204,7 +218,7 @@ def train(street: int, data_dir: str = settings.train_data_directory,
             # unconditional-construction bug this branch exists to avoid —
             # it would silently turn --no-valid into held-out validation.
             train_source = RawBucketDataset(train_prefix, bc, device,
-                                            extra_prefixes=[valid_prefix])
+                                            files=split.train + split.valid)
             valid_source = None
             print(f'Streaming raw samples: {len(train_source)} train '
                   f'(bootstrap — any valid raws folded in, bucketized per '

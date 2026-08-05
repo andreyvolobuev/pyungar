@@ -7,6 +7,12 @@ intervals are covered evenly, whether any board appears in BOTH the train and
 valid split (which would make every reported validation loss optimistic), and
 what the current bucket centroids were fit with.
 
+The split is resolved the way the pipeline really produces it — every raw file
+is written as ``{street}_train_*.raw.pt`` and the validation set is the frozen
+basename list in data/turn_work/ — via
+``data_generation.resolve_raw_split``; there are no ``{street}_valid_*.raw.pt``
+files to glob.
+
     PYTHONPATH=. venv/bin/python scripts/inventory_raw.py --street turn
 """
 
@@ -22,18 +28,18 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from deepstack import settings
 from deepstack.buckets import bucketer
-from deepstack.datagen.data_generation import iter_raw_batches
+from deepstack.datagen.data_generation import iter_raw_files, resolve_raw_split
 
 _STREETS = {'flop': settings.FLOP, 'turn': settings.TURN}
 _POT_EDGES = [100, 200, 400, 2000, 6000, 19951]
 
 
-def _scan(prefix):
+def _scan(files):
     """-> (n_samples, board_keys set, pot Counter over _POT_EDGES bins)."""
     n = 0
     boards = set()
     pots = Counter()
-    for _path, d in iter_raw_batches(prefix):
+    for _path, d in iter_raw_files(files):
         n += int(d['pot'].shape[0])
         for row in d['board']:
             boards.add(tuple(int(c) for c in row.tolist()))
@@ -43,12 +49,14 @@ def _scan(prefix):
     return n, boards, pots
 
 
-def run_inventory(street_name, data_dir):
+def run_inventory(street_name, data_dir, list_dir=None):
     """Run inventory for a given street and data directory.
 
     Args:
         street_name: 'turn' or 'flop'
         data_dir: path to the data directory containing raw sample files
+        list_dir: directory holding the frozen {street}_valid_basenames.txt
+            (defaults to settings.valid_basenames_directory)
     """
     if street_name not in _STREETS:
         raise ValueError(f"Unknown street: {street_name}")
@@ -56,10 +64,13 @@ def run_inventory(street_name, data_dir):
     street = _STREETS[street_name]
     print(f'=== raw inventory: {street_name} ===')
 
+    split_files = resolve_raw_split(data_dir, street_name, list_dir=list_dir)
+    print(split_files.describe())
+
     splits = {}
-    for split in ('train', 'valid'):
-        prefix = os.path.join(data_dir, f'{street_name}_{split}')
-        n, boards, pots = _scan(prefix)
+    for split, files in (('train', split_files.train),
+                         ('valid', split_files.valid)):
+        n, boards, pots = _scan(files)
         splits[split] = (n, boards)
         print(f'\n[{split}] {n} samples over {len(boards)} distinct boards')
         if n:
@@ -96,9 +107,11 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--street', choices=sorted(_STREETS), required=True)
     p.add_argument('--data-dir', default=settings.train_data_directory)
+    p.add_argument('--list-dir', default=settings.valid_basenames_directory,
+                   help='where the frozen {street}_valid_basenames.txt lives')
     args = p.parse_args()
 
-    run_inventory(args.street, args.data_dir)
+    run_inventory(args.street, args.data_dir, list_dir=args.list_dir)
 
 
 if __name__ == '__main__':

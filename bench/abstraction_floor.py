@@ -35,20 +35,31 @@ from deepstack.buckets import bucket_conversion
 from deepstack.buckets import coverage_modes
 from deepstack.buckets.bucket_conversion import BucketConversion
 from deepstack.cards import card_tools
-from deepstack.datagen.data_generation import iter_raw_batches
+from deepstack.datagen.data_generation import iter_raw_files, resolve_raw_split
 from deepstack.eval import abstraction
 
 _STREETS = {'flop': settings.FLOP, 'turn': settings.TURN}
 _SCRATCH = 'data/cache/abstraction_bench'
 
 
-def _load_samples(prefix, limit):
-    """-> list of (board, ranges (2,1326), cfvs (2,1326), pot)."""
+def _load_samples(files, limit):
+    """-> list of (board, ranges (2,1326), cfvs (2,1326), pot).
+
+    STRIDES across files instead of reading a prefix of the first ones. The
+    corpus is one file per board (scripts/gen_turns_queue.py), so taking the
+    first `limit` rows in file order would draw 400 samples from 3-4 boards
+    and silently shrink the fixed 16-board panel below to 3-4 boards — while
+    still printing a healthy-looking pair count. Taking a few rows from each
+    of many files makes the sample span as many boards as it has samples.
+    """
     import torch
+    if not files:
+        return []
+    per_file = max(1, -(-limit // len(files)))  # ceil
     out = []
-    for _path, d in iter_raw_batches(prefix):
+    for _path, d in iter_raw_files(files):
         n = int(d['pot'].shape[0])
-        for i in range(n):
+        for i in range(min(per_file, n)):
             board = d['board'][i].to(torch.long)
             ranges = torch.stack([d['p1_range'][i], d['p2_range'][i]]).to(
                 settings.device, settings.dtype)
@@ -168,6 +179,10 @@ def main():
     p.add_argument('--schemes',
                    default='baseline,rank1000,balanced1000,canonical,k2000,k4000')
     p.add_argument('--data-dir', default=settings.train_data_directory)
+    p.add_argument('--list-dir', default=settings.valid_basenames_directory,
+                   help='where the frozen {street}_valid_basenames.txt lives; '
+                        'that list, not any filename, defines the held-out '
+                        'split')
     p.add_argument('--clean', action='store_true',
                    help='Delete previously fitted scratch centroids first.')
     args = p.parse_args()
@@ -184,13 +199,22 @@ def main():
     if args.clean and os.path.isdir(_SCRATCH):
         shutil.rmtree(_SCRATCH)
 
-    prefix = os.path.join(args.data_dir, f'{args.street}_valid')
-    samples = _load_samples(prefix, args.samples)
+    # The held-out split is the frozen basename list applied to the
+    # {street}_train_*.raw.pt files. Generation never writes
+    # {street}_valid_*.raw.pt, so the old glob for them matched nothing on a
+    # correctly restored corpus and this bench exited before scoring anything.
+    split = resolve_raw_split(args.data_dir, args.street,
+                              list_dir=args.list_dir)
+    print(split.describe())
+    samples = _load_samples(split.valid, args.samples)
     if not samples:
         raise SystemExit(
-            f'No raw samples at {prefix}_*.raw.pt. Restore them first; '
-            f'the bench scores schemes against real solved situations.')
-    print(f'scoring {len(samples)} held-out samples\n')
+            f'No held-out raw samples resolved from {args.data_dir} '
+            f'({split.describe()}). Restore them first; the bench scores '
+            f'schemes against real solved situations.')
+    boards_in_sample = len({card_tools.board_to_key(s[0]) for s in samples})
+    print(f'scoring {len(samples)} held-out samples over '
+          f'{boards_in_sample} distinct boards\n')
 
     original_dir = settings.bucket_directory
     original_k = settings.bucket_count

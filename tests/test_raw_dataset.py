@@ -172,6 +172,44 @@ def test_extra_prefixes_absent_is_not_an_error():
         assert len(dataset) == 4
 
 
+def _real_layout_corpus(tmp_path, monkeypatch, train_rows=8, valid_rows=4):
+    """The layout the pipeline really produces: every file is
+    turn_train_<stem>.raw.pt, and the held-out split is the frozen basename
+    list — never a turn_valid_*.raw.pt file."""
+    data_dir = tmp_path / 'data'
+    list_dir = tmp_path / 'work'
+    data_dir.mkdir()
+    list_dir.mkdir()
+    _write_raw(str(data_dir), n=train_rows, stem='boardA',
+               boards=[_BOARDS[0]] * train_rows)
+    _write_raw(str(data_dir), n=valid_rows, stem='boardB', seed=1,
+               boards=[_BOARDS[1]] * valid_rows)
+    with open(list_dir / 'turn_valid_basenames.txt', 'w') as handle:
+        handle.write('boardB\n')
+    monkeypatch.setattr(settings, 'valid_basenames_directory', str(list_dir))
+    monkeypatch.setattr(settings, 'model_directory', str(tmp_path / 'models'))
+    return data_dir
+
+
+def test_raw_training_validates_on_the_frozen_split(tmp_path, monkeypatch, capsys):
+    """Regression (C1): --raw with validation resolved the valid split by
+    globbing turn_valid_*.raw.pt, which the pipeline never writes — so it
+    raised 'No raw samples at .../turn_valid_*.raw.pt' on a corpus that has
+    a perfectly good held-out split.
+    """
+    from deepstack.training.train import train
+
+    data_dir = _real_layout_corpus(tmp_path, monkeypatch)
+    assert not list(data_dir.glob('turn_valid_*.raw.pt'))
+
+    train(street=settings.TURN, data_dir=str(data_dir), epoch_count=1,
+          batch_size=4, tag='raw_valid_test', validate=True, use_raw=True)
+
+    out = capsys.readouterr().out
+    assert 'Streaming raw samples: 8 train, 4 valid' in out
+    assert re.search(r'valid=\d', out), 'no held-out validation actually ran'
+
+
 def test_bootstrap_streaming_folds_valid_in_and_labels_train(tmp_path, monkeypatch, capsys):
     """Regression (fix round 1): `--raw --no-valid` (use_raw=True,
     validate=False) with a real valid split present on disk -- the normal
@@ -184,13 +222,8 @@ def test_bootstrap_streaming_folds_valid_in_and_labels_train(tmp_path, monkeypat
     """
     from deepstack.training.train import train
 
-    data_dir = tmp_path / 'data'
-    data_dir.mkdir()
-    _write_raw(str(data_dir), n=8, split='train')
-    _write_raw(str(data_dir), n=4, split='valid', seed=1)
-
+    data_dir = _real_layout_corpus(tmp_path, monkeypatch)
     model_dir = tmp_path / 'models'
-    monkeypatch.setattr(settings, 'model_directory', str(model_dir))
 
     train(street=settings.TURN, data_dir=str(data_dir), epoch_count=2,
          batch_size=4, tag='bootstrap_stream_test', validate=False,
