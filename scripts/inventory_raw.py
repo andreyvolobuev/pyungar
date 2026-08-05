@@ -43,19 +43,22 @@ def _scan(prefix):
     return n, boards, pots
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--street', choices=sorted(_STREETS), required=True)
-    p.add_argument('--data-dir', default=settings.train_data_directory)
-    args = p.parse_args()
+def run_inventory(street_name, data_dir):
+    """Run inventory for a given street and data directory.
 
-    street = _STREETS[args.street]
-    print(f'=== raw inventory: {args.street} ===')
+    Args:
+        street_name: 'turn' or 'flop'
+        data_dir: path to the data directory containing raw sample files
+    """
+    if street_name not in _STREETS:
+        raise ValueError(f"Unknown street: {street_name}")
+
+    street = _STREETS[street_name]
+    print(f'=== raw inventory: {street_name} ===')
 
     splits = {}
     for split in ('train', 'valid'):
-        prefix = os.path.join(args.data_dir, f'{args.street}_{split}')
+        prefix = os.path.join(data_dir, f'{street_name}_{split}')
         n, boards, pots = _scan(prefix)
         splits[split] = (n, boards)
         print(f'\n[{split}] {n} samples over {len(boards)} distinct boards')
@@ -86,6 +89,16 @@ def main():
               'candidate scheme.')
     else:
         print(f'\nno centroids at {path}')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--street', choices=sorted(_STREETS), required=True)
+    p.add_argument('--data-dir', default=settings.train_data_directory)
+    args = p.parse_args()
+
+    run_inventory(args.street, args.data_dir)
 
 
 if __name__ == '__main__':
