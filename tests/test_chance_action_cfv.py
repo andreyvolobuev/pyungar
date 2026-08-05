@@ -66,8 +66,16 @@ RESULTS = []
 
 
 def test_settings_restored():
-    """Dummy test to ensure teardown_module is called by pytest."""
-    pass
+    """Ensure pytest runs setup/teardown_module for this file.
+
+    Its real job is to exist so teardown_module fires and restores the CFR
+    settings this module lowers (otherwise the override poisons every module
+    collected afterwards). Asserting the LOWERED values are in effect makes it
+    fail if setup_module ever stops running too — a silent 20x slowdown here
+    and, worse, no evidence that the teardown it guards is being reached.
+    """
+    assert settings.cfr_iters[settings.TURN] == ITERS
+    assert settings.cfr_skip_iters[settings.TURN] == SKIP
 
 
 def check(name, ok, extra=''):

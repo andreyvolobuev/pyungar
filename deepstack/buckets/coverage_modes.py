@@ -15,21 +15,24 @@ modes trade that fixed absolute meaning for full coverage:
     balanced_buckets  keeps the global centroids and assigns hands under a
                       per-bucket quota so none stays empty. This does NOT
                       make it "closer to the original meaning" -- measured
-                      (see task-6-report.md, 12-board panel): only ~6-14%
-                      of hands per board (~9% overall) land on their
-                      actual nearest centroid, the rest sitting at several
-                      times (roughly 3x-11x, mean, per board) that
-                      distance, and its cross-board consistency is
-                      measurably worse than rank_buckets's even though
-                      both reach full coverage (0.97 vs 0.99 mean Pearson,
-                      66/66 pairs both). rank_buckets dominates it on both
-                      axes measured so far. balanced_buckets is kept as a
-                      documented negative result / measured alternative,
-                      not a recommended one.
+                      on a 12-board turn panel: only ~6-14% of hands per
+                      board (1195/13536, ~9% overall) land on their actual
+                      nearest centroid, the rest sitting at several times
+                      (roughly 3x-11x, mean, per board) that distance, and
+                      its cross-board consistency is measurably worse than
+                      rank_buckets's even though both reach full coverage
+                      (0.9663 vs 0.9920 mean Pearson, 66/66 pairs both).
+                      rank_buckets dominates it on both axes measured so
+                      far. balanced_buckets is kept as a documented
+                      negative result / measured alternative, not a
+                      recommended one.
 
 Neither is free: see cross_board_consistency in deepstack/eval/abstraction.py
-for the metric that prices what full coverage gives up, and
-task-6-report.md for the measurements behind the numbers above.
+for the metric that prices what full coverage gives up. The numbers quoted
+here are reproducible with
+
+    PYTHONPATH=. venv/bin/python bench/abstraction_floor.py --street turn \\
+        --schemes baseline,rank1000,balanced1000
 """
 
 import numpy as np
@@ -93,8 +96,8 @@ def balanced_buckets(board: torch.Tensor, bucket_count: int,
     the hands round 0 couldn't fit, respecting the same quota.
 
     Full coverage is not free, and it is not "closer to the original
-    meaning" than rank_buckets either -- measured on a 12-board panel
-    (task-6-report.md): forcing every bucket to be non-empty this way
+    meaning" than rank_buckets either -- measured on a 12-board turn
+    panel: forcing every bucket to be non-empty this way
     means only ~6-14% of hands per board (~9% overall, 1195/13536) reach
     their true nearest centroid; the rest are pushed to a bucket several
     times (roughly 3x-11x, mean, per board) farther away because their

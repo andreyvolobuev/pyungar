@@ -37,14 +37,17 @@ from deepstack.solver.tree_builder import Node
 from tests._cfr_settings_snapshot import PRISTINE_CFR_ITERS, PRISTINE_CFR_SKIP_ITERS
 
 
+_LOWERED_ITERS, _LOWERED_SKIP = 50, 25
+
+
 def _apply_lowered_iters():
     """Apply lowered iteration counts for this module's performance optimization.
 
     Called from setup_module (pytest) and __main__ (direct run).
     NOT called at import time, to keep collection phase clean.
     """
-    settings.cfr_iters[settings.TURN] = 50
-    settings.cfr_skip_iters[settings.TURN] = 25
+    settings.cfr_iters[settings.TURN] = _LOWERED_ITERS
+    settings.cfr_skip_iters[settings.TURN] = _LOWERED_SKIP
 
 
 def setup_module(_module):
@@ -63,8 +66,16 @@ RESULTS = []
 
 
 def test_settings_restored():
-    """Dummy test to ensure teardown_module is called by pytest."""
-    pass
+    """Ensure pytest runs setup/teardown_module for this file.
+
+    Its real job is to exist so teardown_module fires and restores the CFR
+    settings this module lowers (otherwise the override poisons every module
+    collected afterwards, which is what broke test_table_s3_actions).
+    Asserting the LOWERED values are in effect makes it fail if setup_module
+    ever stops running too, instead of passing vacuously.
+    """
+    assert settings.cfr_iters[settings.TURN] == _LOWERED_ITERS
+    assert settings.cfr_skip_iters[settings.TURN] == _LOWERED_SKIP
 
 
 def check(name, ok, extra=''):
