@@ -37,6 +37,11 @@ def main():
     p.add_argument('--street', choices=sorted(_STREETS), required=True)
     p.add_argument('--data-dir', default=settings.train_data_directory)
     p.add_argument('--bucket-count', type=int, default=settings.bucket_count)
+    p.add_argument('--bucket-scheme', default=settings.bucket_scheme,
+                   choices=settings.bucket_schemes,
+                   help='How hands are ASSIGNED to buckets (settings.'
+                        'bucket_scheme). Inference must run under the SAME '
+                        'scheme — set DEEPSTACK_BUCKET_SCHEME when playing.')
     p.add_argument('--force', action='store_true',
                    help='Re-bucketize even if .inputs.pt already exist.')
     p.add_argument('--workers', type=int, default=_default_workers(),
@@ -47,7 +52,20 @@ def main():
 
     street = _STREETS[args.street]
     name = _NAMES[street]
+    settings.bucket_scheme = args.bucket_scheme
     print(f'Device: {settings.device}  workers: {args.workers}')
+    print(f'Bucket scheme: {settings.bucket_scheme} '
+          f'(k={args.bucket_count})')
+    if settings.bucket_scheme != 'global':
+        # Nothing downstream can detect the mismatch: a network trained on
+        # one assignment and queried under another returns well-formed,
+        # meaningless numbers.
+        print(f'  *** Data bucketized under scheme '
+              f"'{settings.bucket_scheme}'. Every process that USES the "
+              f'resulting network — play.py, the bot service, data '
+              f'generation for the next street — must run with '
+              f"DEEPSTACK_BUCKET_SCHEME={settings.bucket_scheme} or its "
+              f'output is meaningless, with no error anywhere. ***')
 
     for split in ('train', 'valid'):
         prefix = os.path.join(args.data_dir, f'{name}_{split}')

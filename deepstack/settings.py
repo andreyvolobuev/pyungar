@@ -151,6 +151,24 @@ def apply_cfr_iter_overrides(spec) -> None:
 # ---------------------------------------------------------------------------
 bucket_count = 1000
 aux_bucket_count = 169
+
+# How turn/flop hands are ASSIGNED to those buckets. One switch, read by both
+# the bucketize step and inference (both go through bucketer.compute_buckets),
+# because the two silently produce meaningless output if they disagree: the
+# network's bucket indices would mean different hand sets in training and in
+# play, with no error anywhere.
+#   'global'   nearest global k-means centroid — today's behaviour, and what
+#              every trained checkpoint in data/models was bucketized under.
+#   'rank'     equal-population strength quantiles per board; every board
+#              reaches all `bucket_count` buckets (measured 46-98 of 1000 for
+#              'global', up to 117 hands sharing one value).
+#   'balanced' nearest centroid under a per-bucket quota; full coverage too,
+#              but measurably worse cross-board consistency than 'rank'
+#              (0.9663 vs 0.9920 mean Pearson) — a documented negative result.
+# River (per-board k-means) and preflop (169 fixed hand types) are unaffected:
+# neither feeds a cross-board value network.
+bucket_scheme = os.environ.get('DEEPSTACK_BUCKET_SCHEME', 'global')
+bucket_schemes = ('global', 'rank', 'balanced')
 nn_hidden_layers = 7
 nn_hidden_size = 500
 

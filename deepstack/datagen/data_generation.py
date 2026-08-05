@@ -366,8 +366,13 @@ def bucketize_raw_prefix(save_prefix: str, bucket_count: int = None,
     # spawn, not fork: the parent has already imported torch (and may have
     # initialized CUDA/OpenMP threads) — forked workers deadlock on Linux.
     # Workers are pure-CPU matmuls; keep them off the GPU.
-    saved_device_env = os.environ.get('DEEPSTACK_DEVICE')
+    saved_env = {name: os.environ.get(name)
+                 for name in ('DEEPSTACK_DEVICE', 'DEEPSTACK_BUCKET_SCHEME')}
     os.environ['DEEPSTACK_DEVICE'] = 'cpu'
+    # A spawned worker re-imports settings from scratch, so it would read the
+    # DEFAULT bucket scheme however the parent was configured — silently
+    # bucketizing the corpus under a different assignment than requested.
+    os.environ['DEEPSTACK_BUCKET_SCHEME'] = settings.bucket_scheme
     try:
         with ProcessPoolExecutor(max_workers=workers,
                                  mp_context=mp.get_context('spawn'),
@@ -375,10 +380,11 @@ def bucketize_raw_prefix(save_prefix: str, bucket_count: int = None,
                                  initargs=(bc,)) as ex:
             results = list(ex.map(_bucketize_worker, args_iter))
     finally:
-        if saved_device_env is not None:
-            os.environ['DEEPSTACK_DEVICE'] = saved_device_env
-        else:
-            os.environ.pop('DEEPSTACK_DEVICE', None)
+        for name, value in saved_env.items():
+            if value is not None:
+                os.environ[name] = value
+            else:
+                os.environ.pop(name, None)
     return sum(results)
 
 
@@ -1272,18 +1278,24 @@ def generate_data_parallel(street: int, data_count: int, save_prefix: str,
     method = 'fork' if sys.platform == 'linux' else 'spawn'
 
     # Force workers to CPU: spawned processes inherit env vars, and settings.py
-    # reads DEEPSTACK_DEVICE at import time (before _parallel_worker runs)
-    saved_device_env = os.environ.get('DEEPSTACK_DEVICE')
+    # reads DEEPSTACK_DEVICE at import time (before _parallel_worker runs).
+    # The bucket scheme rides along for the same reason — a spawned worker
+    # re-imports settings and would otherwise bucket under the default while
+    # the parent used another scheme.
+    saved_env = {name: os.environ.get(name)
+                 for name in ('DEEPSTACK_DEVICE', 'DEEPSTACK_BUCKET_SCHEME')}
     os.environ['DEEPSTACK_DEVICE'] = 'cpu'
+    os.environ['DEEPSTACK_BUCKET_SCHEME'] = settings.bucket_scheme
 
     ctx = mp.get_context(method)
     with ctx.Pool(len(worker_args)) as pool:
         results = pool.map(_parallel_worker, worker_args)
 
-    if saved_device_env is not None:
-        os.environ['DEEPSTACK_DEVICE'] = saved_device_env
-    else:
-        os.environ.pop('DEEPSTACK_DEVICE', None)
+    for name, value in saved_env.items():
+        if value is not None:
+            os.environ[name] = value
+        else:
+            os.environ.pop(name, None)
 
     torch.set_num_threads(original_threads)
 

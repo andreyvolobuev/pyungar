@@ -36,7 +36,8 @@ _N_HIST_BINS = 50
 _KMEANS_MAX_ITERS = 50
 _KMEANS_SEED = 42
 _FLOP_BUCKET_SAMPLE_CAP = 1176
-_BUCKET_CACHE: OrderedDict[tuple[int, ...], torch.Tensor] = OrderedDict()
+# keyed by (board key, settings.bucket_scheme) — see compute_buckets
+_BUCKET_CACHE: OrderedDict[tuple, torch.Tensor] = OrderedDict()
 _BUCKET_CACHE_MAX = 256
 
 # Streets that use the global clustering (fed to cross-board value networks).
@@ -167,10 +168,23 @@ def _cache_put(board_key, value):
 
 
 
+def current_scheme() -> str:
+    """The active turn/flop bucket ASSIGNMENT scheme (settings.bucket_scheme)."""
+    scheme = getattr(settings, 'bucket_scheme', 'global')
+    if scheme not in settings.bucket_schemes:
+        raise ValueError(
+            f"Unknown settings.bucket_scheme {scheme!r}; expected one of "
+            f"{', '.join(settings.bucket_schemes)}.")
+    return scheme
+
+
 def compute_buckets(board: torch.Tensor) -> torch.Tensor:
     board = card_tools.canonicalize_board(board)
     board_key = card_tools.board_to_key(board)
-    cached = _cache_get(board_key)
+    scheme = current_scheme()
+    # The scheme is part of the cache key: the cached vector IS the scheme's
+    # answer, and nothing else would notice a mid-process switch.
+    cached = _cache_get((board_key, scheme))
     if cached is not None:
         return cached.clone()
 
@@ -181,12 +195,32 @@ def compute_buckets(board: torch.Tensor) -> torch.Tensor:
     if street == settings.RIVER:
         out = _compute_buckets_river(board, buckets)
     elif street in _GLOBAL_STREETS:
-        out = _compute_buckets_global(board, buckets, street)
+        if scheme == 'global':
+            out = _compute_buckets_global(board, buckets, street)
+        else:
+            # Deliberately NOT via _compute_buckets_global: that path prefers
+            # the persisted {street}_bucket_table.pt, which stores centroid
+            # assignments and would silently answer with the global scheme's
+            # buckets under a different scheme's name.
+            out = _compute_buckets_coverage(board, street, scheme)
     else:
         out = _compute_buckets_preflop(buckets)
 
-    _cache_put(board_key, out)
+    _cache_put((board_key, scheme), out)
     return out.clone()
+
+
+def _compute_buckets_coverage(board: torch.Tensor, street: int,
+                              scheme: str) -> torch.Tensor:
+    """Full-coverage assignment modes (see buckets/coverage_modes.py)."""
+    from deepstack.buckets import coverage_modes
+
+    if scheme == 'rank':
+        out = coverage_modes.rank_buckets(board, BUCKET_COUNT)
+    else:
+        out = coverage_modes.balanced_buckets(board, BUCKET_COUNT,
+                                              load_centroids(street))
+    return out.to(torch.long).cpu()
 
 
 

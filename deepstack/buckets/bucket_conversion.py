@@ -52,7 +52,11 @@ class BucketConversion:
         board = card_tools.canonicalize_board(board)
         board_key = card_tools.board_to_key(board)
         self._board_key = board_key
-        cache_key = (board_key, int(self.bucket_count))
+        # The matrices encode one bucket ASSIGNMENT, so the scheme that
+        # produced it is part of their identity — without it a mid-process
+        # switch silently reuses the previous scheme's matrices.
+        cache_key = (board_key, int(self.bucket_count),
+                     getattr(settings, 'bucket_scheme', 'global'))
 
         cached = _cache_get(cache_key)
         if cached is not None:
