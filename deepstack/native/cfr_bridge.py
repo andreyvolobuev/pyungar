@@ -499,9 +499,14 @@ def solve_native(lookahead) -> None:
                 c_params.warm_mode = 1
                 c_params.warm_b = b
                 c_params.gadget_warm_range = _to_float_ptr(wr_np)
-            else:  # conservative: seed gadget from b*warm + (1-b)*uniform
-                uniform = card_tools.get_uniform_range(tree.board).to(settings.device)
-                blended = (b * wr + (1.0 - b) * uniform).cpu().numpy().astype(np.float32).copy()
+            else:  # conservative: seed gadget from b*warm + (1-b)*always_follow
+                # In follow-through units "uniform" means "always follows" --
+                # the all-ones mask over valid hands -- not a distribution
+                # summing to 1. get_uniform_range is off by the valid-hand
+                # count (same unit conflation as the bug this task removes
+                # from the Python conservative branch in lookahead.py).
+                always_follow = card_tools.get_possible_hand_indexes(tree.board).to(settings.device)
+                blended = (b * wr + (1.0 - b) * always_follow).cpu().numpy().astype(np.float32).copy()
                 _gadget_keep.append(blended)
                 c_params.warm_mode = 2
                 c_params.gadget_warm_init = _to_float_ptr(blended)

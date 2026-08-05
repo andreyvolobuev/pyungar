@@ -40,6 +40,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from deepstack import settings
 from deepstack.cards import card_tools
 from deepstack.settings import Players
+from deepstack.solver import lookahead
 from deepstack.solver.continual_resolving import ContinualResolving
 from deepstack.solver.resolving import Resolving
 from deepstack.solver.tree_builder import Node
@@ -190,7 +191,17 @@ def test_python_and_native_agree_on_aggressive_warm_start():
     same already-correct numbers, with no native-side change required.
     Pre-fix measurement on this exact scenario: Python opp_range
     max=1.000/sum=1019.6 vs native max=0.101/sum=57.1 -- wildly divergent.
+
+    Guarded on _NATIVE_AVAILABLE: Lookahead sets
+    `self._use_native = use_native and _NATIVE_AVAILABLE`, so on a machine
+    without the compiled library `use_native=True` silently degrades to the
+    Python path and this test would compare Python to itself and report
+    green without exercising the native solver at all.
     """
+    assert lookahead._NATIVE_AVAILABLE, (
+        'native CFR library not available -- this test must exercise the '
+        'native path, not silently degrade to python-vs-python')
+
     board = card_tools.string_to_board('Kd8s3h2c9d')
     estimate = _discriminating_river_estimate(board)
 
