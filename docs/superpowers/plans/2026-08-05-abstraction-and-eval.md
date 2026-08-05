@@ -1210,6 +1210,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from deepstack import settings
 from deepstack.buckets import bucketer
+from deepstack.buckets import bucket_conversion
 from deepstack.buckets import coverage_modes
 from deepstack.buckets.bucket_conversion import BucketConversion
 from deepstack.cards import card_tools
@@ -1253,6 +1254,12 @@ def _activate(scheme_dir, bucket_count, mode=None, street=None):
     bucketer.BUCKET_COUNT = bucket_count
     bucketer.reset_centroid_cache()
     bucketer.reset_bucket_table_cache()
+    # BucketConversion caches its matrices by (board_key, bucket_count) only,
+    # NOT by scheme. Without this the second scheme silently reuses the
+    # first's matrices and every scheme scores identically — verified: the
+    # NN-input slot count came back 115/115/115 for three different schemes
+    # until this cache was cleared, then 115/1000/1000.
+    bucket_conversion._BUCKET_CONVERSION_CACHE.clear()
 
     if mode == 'rank':
         bucketer.compute_buckets = (
@@ -1396,6 +1403,47 @@ if __name__ == '__main__':
 
 Run: `PYTHONPATH=. venv/bin/python bench/abstraction_floor.py --street turn --samples 5 --schemes baseline`
 Expected: `SystemExit` with the "Restore them first" message — not a traceback.
+
+- [ ] **Step 2b: Prove the schemes are not being confused with each other**
+
+Before trusting any comparison, confirm `_activate` really switches schemes.
+Run this and check the three rows differ:
+
+```bash
+PYTHONPATH=. venv/bin/python - <<'PY'
+import torch
+from deepstack import settings
+from deepstack.cards import card_tools
+from deepstack.buckets import bucketer, bucket_conversion, coverage_modes
+from deepstack.buckets.bucket_conversion import BucketConversion
+
+BC = settings.bucket_count
+board = card_tools.string_to_board('4h7s8hQh')
+
+def slots(fn):
+    orig = bucketer.compute_buckets
+    if fn: bucketer.compute_buckets = fn
+    bucket_conversion._BUCKET_CONVERSION_CACHE.clear()
+    try:
+        conv = BucketConversion(bucket_count=BC); conv.set_board(board)
+        r = conv.card_range_to_bucket_range(card_tools.get_uniform_range(board))
+        return int((r > 0).sum()), float(r.sum())
+    finally:
+        bucketer.compute_buckets = orig
+        bucket_conversion._BUCKET_CONVERSION_CACHE.clear()
+
+print('current  ', slots(None))
+print('rank1000 ', slots(lambda b: coverage_modes.rank_buckets(b, BC)))
+print('balanced ', slots(lambda b: coverage_modes.balanced_buckets(
+    b, BC, bucketer.load_centroids(settings.TURN))))
+PY
+```
+
+Expected: `current` reports roughly 50-115 non-zero input slots, both
+full-coverage modes report 1000, and every row's range sum is 1.0000 (which
+proves no probability mass went missing). If all three rows agree, the
+conversion cache is not being cleared and every later number in this bench is
+meaningless — fix that before going on.
 
 - [ ] **Step 3: Verify against restored raws**
 
