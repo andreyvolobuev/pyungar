@@ -99,6 +99,34 @@ def load_data(data_dir: str, street_name: str, device: torch.device,
     return train_data, valid_data
 
 
+def _tensor_batches(inputs, targets, masks, perm, n, batch_size, device,
+                    min_batch: int = 2):
+    """Mini-batches of `perm`-permuted rows from pre-materialized tensors.
+
+    Extracted verbatim from the training loop when streaming grew its own
+    file-major iterator: the tensor path must keep issuing exactly the same
+    ops in the same order, because every number this project has recorded
+    came out of it.
+    """
+    for start in range(0, n, batch_size):
+        end = min(start + batch_size, n)
+        if end - start < min_batch:
+            continue
+        idx = perm[start:end]
+        yield (inputs[idx].to(device, non_blocking=True),
+               targets[idx].to(device, non_blocking=True),
+               masks[idx].to(device, non_blocking=True))
+
+
+def _tensor_spans(inputs, targets, masks, n, batch_size, device):
+    """Sequential validation spans from pre-materialized tensors."""
+    for start in range(0, n, batch_size):
+        end = min(start + batch_size, n)
+        yield (inputs[start:end].to(device, non_blocking=True),
+               targets[start:end].to(device, non_blocking=True),
+               masks[start:end].to(device, non_blocking=True))
+
+
 def train(street: int, data_dir: str = settings.train_data_directory,
           epoch_count: int = settings.epoch_count,
           batch_size: int = settings.train_batch_size,
@@ -245,26 +273,25 @@ def train(street: int, data_dir: str = settings.train_data_directory,
     for epoch in range(1, epoch_count + 1):
         t0 = time.time()
 
-        perm_device = train_inputs.device if train_inputs is not None else torch.device('cpu')
-        perm = torch.randperm(n_train, device=perm_device)
-
         # --- Training ---
         network.train()
         train_loss_sum = 0.0
         train_batches = 0
 
-        for start in range(0, n_train, batch_size):
-            end = min(start + batch_size, n_train)
-            if end - start < 2:
-                continue
-            idx = perm[start:end]
-            if train_source is not None:
-                batch_in, batch_tgt, batch_mask = train_source.batch(idx)
-            else:
-                batch_in = train_inputs[idx].to(device, non_blocking=True)
-                batch_tgt = train_targets[idx].to(device, non_blocking=True)
-                batch_mask = train_masks[idx].to(device, non_blocking=True)
+        if train_source is not None:
+            # File-major: each raw file is loaded once per epoch, rows are
+            # shuffled inside a window of files. Random access over a global
+            # permutation would re-read the corpus ~125x per epoch.
+            train_batches_iter = train_source.iter_epoch(batch_size,
+                                                         min_batch=2)
+        else:
+            perm_device = train_inputs.device
+            perm = torch.randperm(n_train, device=perm_device)
+            train_batches_iter = _tensor_batches(
+                train_inputs, train_targets, train_masks, perm, n_train,
+                batch_size, device, min_batch=2)
 
+        for batch_in, batch_tgt, batch_mask in train_batches_iter:
             optimizer.zero_grad()
             output = network(batch_in)
             loss = criterion(output, batch_tgt, batch_mask)
@@ -284,16 +311,18 @@ def train(street: int, data_dir: str = settings.train_data_directory,
             valid_batches = 0
 
             with torch.no_grad():
-                for start in range(0, n_valid, batch_size):
-                    end = min(start + batch_size, n_valid)
-                    span = torch.arange(start, end)
-                    if valid_source is not None:
-                        batch_in, batch_tgt, batch_mask = valid_source.batch(span)
-                    else:
-                        batch_in = valid_inputs[start:end].to(device, non_blocking=True)
-                        batch_tgt = valid_targets[start:end].to(device, non_blocking=True)
-                        batch_mask = valid_masks[start:end].to(device, non_blocking=True)
+                if valid_source is not None:
+                    # shuffle=False reproduces the sequential spans below
+                    # exactly (same rows in the same batches), so a streamed
+                    # validation loss stays comparable to a materialized one.
+                    valid_batches_iter = valid_source.iter_epoch(
+                        batch_size, shuffle=False, min_batch=1)
+                else:
+                    valid_batches_iter = _tensor_spans(
+                        valid_inputs, valid_targets, valid_masks, n_valid,
+                        batch_size, device)
 
+                for batch_in, batch_tgt, batch_mask in valid_batches_iter:
                     output = network(batch_in)
                     loss = criterion(output, batch_tgt, batch_mask)
                     valid_loss_sum += loss.item()
