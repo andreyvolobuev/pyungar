@@ -635,7 +635,7 @@ if __name__ == '__main__':
 - [ ] **Step 2: Run it against whatever raws are present**
 
 Run: `PYTHONPATH=. venv/bin/python scripts/inventory_raw.py --street turn`
-Expected: with no raws restored yet, `0 samples over 0 distinct boards` for both splits and a centroid summary. No traceback. Once the 41.6 GiB of turn raws are restored, re-run and record the real numbers — they are the input to the Task 6 gate.
+Expected: with no raws restored yet, `0 samples over 0 distinct boards` for both splits and a centroid summary. No traceback. Once the 41.6 GiB of turn raws are restored, re-run and record the real numbers — they are the input to the Task 7 gate.
 
 - [ ] **Step 3: Commit**
 
@@ -660,6 +660,17 @@ The error a **perfect** network still suffers under a given bucketing: collapse 
 - Produces:
   - `deepstack.eval.abstraction.sample_floor(conv, board, ranges, cfvs, pot) -> dict` with keys `mae`, `huber`, `n_hands`, all pot-normalized floats.
   - `deepstack.eval.abstraction.board_coverage(board, bucket_count) -> dict` with keys `distinct`, `max_hands_per_bucket`, `n_hands`.
+  - `deepstack.eval.abstraction.cross_board_consistency(boards, bucket_count) -> dict` with keys `mean_pearson`, `n_pairs`.
+
+**Why the third function exists.** A scheme that populates every bucket on
+every board drives `sample_floor` to ~0 by construction — roughly one hand
+per bucket loses nothing in the round trip. Floor alone would therefore
+select such a scheme automatically without proving anything. The trade it
+makes is on the other axis: with no board input, the network can only use a
+bucket index that means the same thing on every board.
+`cross_board_consistency` measures exactly that, reusing the Pearson-of-
+strength-profiles metric already in `tests/test_bucketing_consistency.py`.
+Both numbers are needed to compare schemes honestly.
 
 - [ ] **Step 1: Write the failing test**
 
@@ -723,6 +734,21 @@ def test_coverage_reports_reachable_buckets():
     assert out['max_hands_per_bucket'] >= 1
     assert out['n_hands'] == int(
         card_tools.get_possible_hand_indexes(board).sum().item())
+
+
+def test_cross_board_consistency_is_high_for_the_global_scheme():
+    """Bucket b must mean the same strength on every board — the network
+    has no board input. The current global clustering is built for this, so
+    it is the calibration point for the metric itself."""
+    boards = [card_tools.string_to_board(s) for s in
+              ('Kd8s3h2c', '7h7d2c9s', 'AhTh4d5c')]
+
+    out = abstraction.cross_board_consistency(boards, settings.bucket_count)
+
+    assert out['n_pairs'] == 3
+    assert out['mean_pearson'] > 0.5, (
+        f"global buckets should be board-consistent, got "
+        f"{out['mean_pearson']:.3f}")
 ```
 
 - [ ] **Step 2: Run it to confirm it fails**
@@ -824,12 +850,53 @@ def board_coverage(board: torch.Tensor, bucket_count: int) -> dict:
         'max_hands_per_bucket': int(populated.max().item()),
         'n_hands': int(valid.numel()),
     }
+
+
+def cross_board_consistency(boards: list, bucket_count: int) -> dict:
+    """Does bucket b mean the same hand strength on every board?
+
+    The value network has no board input, so a bucket index is only usable
+    if its meaning is board-independent. This is the counterweight to
+    sample_floor: a scheme that fills every bucket on every board scores a
+    perfect floor by construction, and pays for it here.
+
+    Method (same as tests/test_bucketing_consistency.py): profile each board
+    as bucket index -> mean hand strength of its members, then average the
+    Pearson correlation over every board pair on their shared buckets.
+    """
+    import numpy as np
+    from deepstack.cards import evaluator
+
+    profiles = []
+    for board in boards:
+        buckets = bucketer.compute_buckets(board).cpu().numpy()
+        strengths = evaluator.batch_hand_strength(board).detach().cpu().numpy()
+        valid = buckets >= 0
+        labels, values = buckets[valid], strengths[valid]
+        profile = np.full(bucket_count, np.nan)
+        for b in np.unique(labels):
+            profile[int(b)] = values[labels == b].mean()
+        profiles.append(profile)
+
+    correlations = []
+    for i in range(len(profiles)):
+        for j in range(i + 1, len(profiles)):
+            a, b = profiles[i], profiles[j]
+            shared = ~(np.isnan(a) | np.isnan(b))
+            # Two buckets in common cannot say anything about agreement.
+            if shared.sum() >= 8:
+                correlations.append(float(np.corrcoef(a[shared], b[shared])[0, 1]))
+
+    return {
+        'mean_pearson': float(np.mean(correlations)) if correlations else float('nan'),
+        'n_pairs': len(correlations),
+    }
 ```
 
 - [ ] **Step 5: Run the tests to verify they pass**
 
 Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_abstraction_floor.py -q`
-Expected: 3 passed.
+Expected: 4 passed.
 
 - [ ] **Step 6: Commit**
 
@@ -840,7 +907,262 @@ git commit -m "feat(eval): measure the accuracy a bucketing scheme discards"
 
 ---
 
-### Task 6: Abstraction bench CLI
+### Task 6: Full-coverage bucket assignment modes
+
+Direct requirement from the project owner: every one of the 1000 buckets must
+be reachable on every board. Today ~82 are. Two assignment modes deliver
+that; both keep `compute_buckets`'s existing signature so nothing downstream
+changes.
+
+Read the design note in the spec before starting — full coverage is a
+trade, not a free win, and Task 5's `cross_board_consistency` exists to price
+the other side of it.
+
+**Files:**
+- Create: `deepstack/buckets/coverage_modes.py`
+- Test: `tests/test_coverage_modes.py`
+
+**Interfaces:**
+- Consumes: `card_tools.get_possible_hand_indexes(board)`, `evaluator.batch_hand_strength(board) -> (1326,) float`, `bucketer.load_centroids(street)`, `bucketer._build_strength_cdfs(board, valid_indices) -> (n_valid, 50) float32`.
+- Produces:
+  - `deepstack.buckets.coverage_modes.rank_buckets(board, bucket_count) -> torch.LongTensor (1326,)` — `-1` for impossible hands, otherwise a bucket index; **every** index in `[0, bucket_count)` is populated whenever `n_valid >= bucket_count`.
+  - `deepstack.buckets.coverage_modes.balanced_buckets(board, bucket_count, centroids) -> torch.LongTensor (1326,)` — same contract, but assignment respects the global centroids under a per-bucket quota.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_coverage_modes.py`:
+
+```python
+"""Assignment modes where every board reaches every bucket."""
+
+import os
+import sys
+
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from deepstack import settings
+from deepstack.cards import card_tools, evaluator
+from deepstack.buckets import bucketer
+from deepstack.buckets import coverage_modes
+
+_BOARD = 'Kd8s3h2c'
+
+
+def _valid(board):
+    return card_tools.get_possible_hand_indexes(board) > 0
+
+
+def test_rank_buckets_populate_every_bucket():
+    board = card_tools.string_to_board(_BOARD)
+    k = settings.bucket_count
+
+    buckets = coverage_modes.rank_buckets(board, k)
+
+    used = torch.unique(buckets[buckets >= 0])
+    assert used.numel() == k, f'{used.numel()} of {k} buckets populated'
+    assert int(used.min()) == 0 and int(used.max()) == k - 1
+
+
+def test_rank_buckets_mark_impossible_hands():
+    board = card_tools.string_to_board(_BOARD)
+    buckets = coverage_modes.rank_buckets(board, settings.bucket_count)
+    valid = _valid(board)
+
+    assert (buckets[~valid] == -1).all()
+    assert (buckets[valid] >= 0).all()
+
+
+def test_rank_buckets_are_monotone_in_hand_strength():
+    """Bucket index must track strength, or the index means nothing across
+    boards — the failure that made per-board k-means unusable before."""
+    board = card_tools.string_to_board(_BOARD)
+    buckets = coverage_modes.rank_buckets(board, settings.bucket_count)
+    valid = _valid(board)
+    strength = evaluator.batch_hand_strength(board).to(settings.device)
+
+    b = buckets[valid].to(torch.float32)
+    s = strength[valid]
+    correlation = torch.corrcoef(torch.stack([b, s]))[0, 1].item()
+    assert correlation > 0.99, f'rank/strength correlation {correlation:.4f}'
+
+
+def test_balanced_buckets_populate_every_bucket():
+    board = card_tools.string_to_board(_BOARD)
+    k = settings.bucket_count
+    centroids = bucketer.load_centroids(settings.TURN)
+
+    buckets = coverage_modes.balanced_buckets(board, k, centroids)
+
+    used = torch.unique(buckets[buckets >= 0])
+    assert used.numel() == k, f'{used.numel()} of {k} buckets populated'
+    assert (buckets[~_valid(board)] == -1).all()
+
+
+def test_balanced_buckets_respect_the_quota():
+    board = card_tools.string_to_board(_BOARD)
+    k = settings.bucket_count
+    centroids = bucketer.load_centroids(settings.TURN)
+
+    buckets = coverage_modes.balanced_buckets(board, k, centroids)
+
+    counts = torch.bincount(buckets[buckets >= 0], minlength=k)
+    n_valid = int(_valid(board).sum())
+    quota = -(-n_valid // k)  # ceil
+    assert int(counts.max()) <= quota
+    assert int(counts.min()) >= 1
+```
+
+- [ ] **Step 2: Run it to confirm it fails**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_coverage_modes.py -q`
+Expected: FAIL with `ImportError: cannot import name 'coverage_modes'`.
+
+- [ ] **Step 3: Write `deepstack/buckets/coverage_modes.py`**
+
+```python
+"""Bucket assignments where every board populates every bucket.
+
+The default global clustering fixes each bucket's meaning in feature space,
+so a board only reaches the centroids its own hands sit near — measured at
+52-162 of 1000, with up to 159 hands forced to share one value. These two
+modes trade that fixed absolute meaning for full coverage:
+
+    rank_buckets      equal-population quantiles of hand strength on this
+                      board. Exactly one bucket per ~1.2 hands, so the
+                      round-trip through bucket space loses almost nothing.
+                      Bucket b means "the b-th strength quantile HERE",
+                      which is comparable across boards in rank but not in
+                      absolute equity.
+
+    balanced_buckets  keeps the global centroids, but assigns hands under a
+                      per-bucket quota so none stays empty. Closer to the
+                      original meaning; the quota is what forces coverage.
+
+Neither is free: see cross_board_consistency in deepstack/eval/abstraction.py
+for the metric that prices what full coverage gives up.
+"""
+
+import numpy as np
+import torch
+
+from deepstack import settings
+from deepstack.cards import card_tools
+from deepstack.cards import evaluator
+
+HC = card_tools.HAND_COUNT
+
+
+def _valid_indices(board: torch.Tensor) -> torch.Tensor:
+    return torch.nonzero(
+        card_tools.get_possible_hand_indexes(board) > 0).flatten()
+
+
+def rank_buckets(board: torch.Tensor, bucket_count: int) -> torch.Tensor:
+    """Equal-population strength quantiles; every bucket is populated."""
+    out = torch.full((HC,), -1, dtype=torch.long, device=settings.device)
+    valid = _valid_indices(board)
+    n = int(valid.numel())
+    if n == 0:
+        return out
+
+    strength = evaluator.batch_hand_strength(board).to(settings.device)[valid]
+    # Stable sort so equal-strength hands get consecutive indices rather
+    # than an arbitrary interleaving that would differ run to run.
+    order = torch.argsort(strength, stable=True)
+
+    # Spread n hands over bucket_count buckets as evenly as the counts allow.
+    # With n >= bucket_count every bucket receives at least one hand.
+    positions = torch.arange(n, device=settings.device, dtype=torch.long)
+    assigned = (positions * bucket_count) // max(n, 1)
+    assigned.clamp_(max=bucket_count - 1)
+
+    out[valid[order]] = assigned
+    return out
+
+
+def balanced_buckets(board: torch.Tensor, bucket_count: int,
+                     centroids: np.ndarray) -> torch.Tensor:
+    """Nearest-centroid assignment under a per-bucket quota.
+
+    Greedy by increasing distance: each (hand, bucket) pair is considered
+    best-first, and a pair is taken when the hand is still unassigned and the
+    bucket is below quota. That fills every bucket while keeping each hand as
+    close to its preferred centroid as the quota allows.
+    """
+    from deepstack.buckets.bucketer import _build_strength_cdfs
+
+    out = torch.full((HC,), -1, dtype=torch.long, device=settings.device)
+    valid = _valid_indices(board)
+    n = int(valid.numel())
+    if n == 0:
+        return out
+
+    features = _build_strength_cdfs(board, valid.cpu().numpy())  # (n, n_bins)
+    # Earth-mover distance between CDFs is the L1 gap between them, which is
+    # what the global k-means minimizes — keep the same measure here.
+    distances = np.abs(features[:, None, :] - centroids[None, :, :]).mean(axis=2)
+
+    quota = -(-n // bucket_count)  # ceil
+    taken = np.zeros(bucket_count, dtype=np.int32)
+    assigned = np.full(n, -1, dtype=np.int64)
+
+    flat = np.argsort(distances, axis=None)
+    for pair in flat:
+        hand, bucket = divmod(int(pair), bucket_count)
+        if assigned[hand] >= 0 or taken[bucket] >= quota:
+            continue
+        assigned[hand] = bucket
+        taken[bucket] += 1
+        if taken.sum() == n:
+            break
+
+    out[valid] = torch.from_numpy(assigned).to(settings.device)
+    return out
+```
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_coverage_modes.py -q`
+Expected: 5 passed. `balanced_buckets` sorts a 1176x1000 distance matrix, which takes a few seconds — that is expected, and it is why the bench caches per board.
+
+- [ ] **Step 5: Measure what full coverage costs on the consistency axis**
+
+Run:
+
+```bash
+PYTHONPATH=. venv/bin/python - <<'PY'
+import torch
+from deepstack import settings
+from deepstack.cards import card_tools
+from deepstack.buckets import bucketer, coverage_modes
+from deepstack.eval import abstraction
+
+boards = [card_tools.string_to_board(s)
+          for s in ('Kd8s3h2c', '7h7d2c9s', 'AhTh4d5c', '2s5d9hJc')]
+print('global   :', abstraction.cross_board_consistency(boards, settings.bucket_count))
+
+_orig = bucketer.compute_buckets
+bucketer.compute_buckets = lambda b: coverage_modes.rank_buckets(b, settings.bucket_count)
+print('rank1000 :', abstraction.cross_board_consistency(boards, settings.bucket_count))
+bucketer.compute_buckets = _orig
+PY
+```
+
+Record both numbers in the commit message. This is the evidence for whether
+full coverage is worth its cost; do not editorialise, just report it.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add deepstack/buckets/coverage_modes.py tests/test_coverage_modes.py
+git commit -m "feat(buckets): add full-coverage assignment modes"
+```
+
+---
+
+### Task 7: Abstraction bench CLI
 
 Ranks candidate schemes against preserved raws. A scheme is a directory holding `{street}_centroids.npz` plus a bucket count; the bench points `settings.bucket_directory` at it and resets the bucketer caches, so no production code needs a test hook.
 
@@ -867,9 +1189,16 @@ network could not avoid, plus how much of the bucket space each board reaches.
         --street turn --samples 400 --schemes baseline,canonical,k2000
 
 Schemes:
-    baseline   the centroids currently in data/buckets (no refit)
-    canonical  k=1000 refit over all canonical boards instead of 200 random
-    kNNNN      refit with k=NNNN over all canonical boards
+    baseline      the centroids currently in data/buckets (no refit)
+    canonical     k=1000 refit over all canonical boards instead of 200 random
+    kNNNN         refit with k=NNNN over all canonical boards
+    rank1000      every board populates all 1000 buckets (strength quantiles)
+    balanced1000  every board populates all 1000 buckets (quota'd centroids)
+
+The last two report a floor near zero BY CONSTRUCTION — roughly one hand per
+bucket loses nothing in the round trip. Read their `consistency` column
+alongside it: that is the axis they pay on, and a scheme has to be good on
+both.
 """
 
 import argparse
@@ -881,6 +1210,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from deepstack import settings
 from deepstack.buckets import bucketer
+from deepstack.buckets import coverage_modes
 from deepstack.buckets.bucket_conversion import BucketConversion
 from deepstack.cards import card_tools
 from deepstack.datagen.data_generation import iter_raw_batches
@@ -908,26 +1238,49 @@ def _load_samples(prefix, limit):
     return out
 
 
-def _activate(scheme_dir, bucket_count):
-    """Point the whole bucketing stack at one scheme."""
+_ORIGINAL_COMPUTE_BUCKETS = bucketer.compute_buckets
+
+
+def _activate(scheme_dir, bucket_count, mode=None, street=None):
+    """Point the whole bucketing stack at one scheme.
+
+    Full-coverage modes are installed by swapping bucketer.compute_buckets,
+    which is the single funnel every consumer (BucketConversion, the bench's
+    own coverage call) goes through — so no production code needs a hook.
+    """
     settings.bucket_directory = scheme_dir
     settings.bucket_count = bucket_count
     bucketer.BUCKET_COUNT = bucket_count
     bucketer.reset_centroid_cache()
     bucketer.reset_bucket_table_cache()
 
+    if mode == 'rank':
+        bucketer.compute_buckets = (
+            lambda board: coverage_modes.rank_buckets(board, bucket_count))
+    elif mode == 'balanced':
+        centroids = bucketer.load_centroids(street)
+        bucketer.compute_buckets = (
+            lambda board: coverage_modes.balanced_buckets(
+                board, bucket_count, centroids))
+    else:
+        bucketer.compute_buckets = _ORIGINAL_COMPUTE_BUCKETS
+
 
 def _prepare(scheme, street, street_name):
-    """-> (scheme_dir, bucket_count). Fits centroids if the scheme needs it."""
+    """-> (scheme_dir, bucket_count, mode). Fits centroids if needed."""
     if scheme == 'baseline':
-        return 'data/buckets/', 1000
+        return 'data/buckets/', 1000, None
+    if scheme == 'rank1000':
+        return 'data/buckets/', 1000, 'rank'
+    if scheme == 'balanced1000':
+        return 'data/buckets/', 1000, 'balanced'
 
     scheme_dir = os.path.join(_SCRATCH, scheme) + os.sep
     k = 1000 if scheme == 'canonical' else int(scheme[1:])
     target = os.path.join(scheme_dir, f'{street_name}_centroids.npz')
     if os.path.exists(target):
         print(f'  reusing {target}')
-        return scheme_dir, k
+        return scheme_dir, k, None
 
     os.makedirs(scheme_dir, exist_ok=True)
     _activate(scheme_dir, k)
@@ -935,7 +1288,7 @@ def _prepare(scheme, street, street_name):
           f'(slow, one-off)...')
     bucketer.fit_global_buckets(street, k=k, all_canonical=True,
                                 save=True, verbose=True)
-    return scheme_dir, k
+    return scheme_dir, k, None
 
 
 def main():
@@ -943,7 +1296,8 @@ def main():
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--street', choices=sorted(_STREETS), required=True)
     p.add_argument('--samples', type=int, default=400)
-    p.add_argument('--schemes', default='baseline,canonical,k2000,k4000')
+    p.add_argument('--schemes',
+                   default='baseline,rank1000,balanced1000,canonical,k2000,k4000')
     p.add_argument('--data-dir', default=settings.train_data_directory)
     p.add_argument('--clean', action='store_true',
                    help='Delete previously fitted scratch centroids first.')
@@ -970,13 +1324,13 @@ def main():
             if not scheme:
                 continue
             print(f'--- {scheme} ---')
-            scheme_dir, k = _prepare(scheme, street, args.street)
-            _activate(scheme_dir, k)
+            scheme_dir, k, mode = _prepare(scheme, street, args.street)
+            _activate(scheme_dir, k, mode=mode, street=street)
 
             convs = {}
             mae = huber = 0.0
             distinct = max_per = 0.0
-            boards_seen = set()
+            boards_seen = []
             for board, ranges, cfvs, pot in samples:
                 key = card_tools.board_to_key(board)
                 conv = convs.get(key)
@@ -985,27 +1339,35 @@ def main():
                     conv.set_board(board)
                     convs[key] = conv
                     cov = abstraction.board_coverage(board, k)
-                    if key not in boards_seen:
-                        boards_seen.add(key)
-                        distinct += cov['distinct']
-                        max_per += cov['max_hands_per_bucket']
+                    boards_seen.append(board)
+                    distinct += cov['distinct']
+                    max_per += cov['max_hands_per_bucket']
                 out = abstraction.sample_floor(conv, board, ranges, cfvs, pot)
                 mae += out['mae']
                 huber += out['huber']
 
+            # Sampling the consistency pairs keeps this O(20^2), not O(400^2).
+            consistency = abstraction.cross_board_consistency(
+                boards_seen[:20], k)['mean_pearson']
+
             n = len(samples)
             b = max(len(boards_seen), 1)
-            rows.append((scheme, k, mae / n, huber / n, distinct / b, max_per / b))
+            rows.append((scheme, k, mae / n, huber / n, distinct / b,
+                         max_per / b, consistency))
     finally:
         _activate(original_dir, original_k)
 
-    print(f'\n{"scheme":<12}{"k":>7}{"floor MAE":>12}{"floor Huber":>13}'
-          f'{"buckets/board":>15}{"max hands/bkt":>15}')
-    for scheme, k, mae, huber, distinct, max_per in rows:
-        print(f'{scheme:<12}{k:>7}{mae:>12.4f}{huber:>13.5f}'
-              f'{distinct:>15.0f}{max_per:>15.0f}')
+    print(f'\n{"scheme":<14}{"k":>6}{"floor MAE":>11}{"floor Huber":>13}'
+          f'{"buckets/board":>15}{"max hands/bkt":>15}{"consistency":>13}')
+    for scheme, k, mae, huber, distinct, max_per, consistency in rows:
+        print(f'{scheme:<14}{k:>6}{mae:>11.4f}{huber:>13.5f}'
+              f'{distinct:>15.0f}{max_per:>15.0f}{consistency:>13.3f}')
     print('\nfloor is in units of the pot, measured in CARD space; it is not '
           'comparable to the network validation loss (bucket space).')
+    print('consistency is the mean cross-board Pearson of bucket -> mean hand '
+          'strength. Full-coverage schemes score a near-zero floor by '
+          'construction, so judge them on this column too — the value net '
+          'has no board input and can only use a board-independent index.')
 
 
 if __name__ == '__main__':
@@ -1026,7 +1388,9 @@ Expected: a one-row table. The `buckets/board` column should land near 82 and `f
 - [ ] **Step 4: Run the full sweep and record the winner**
 
 Run: `PYTHONPATH=. venv/bin/python bench/abstraction_floor.py --street turn --samples 400 --schemes baseline,canonical,k2000,k4000,k8000`
-Expected: a five-row table. Record it in the commit message. The winning scheme is the one with the lowest `floor MAE`; note that higher k also thins the training data per bucket, which this bench does not measure — Task 8's actual validation loss is the second half of the gate.
+Expected: one row per scheme. Record the whole table in the commit message.
+
+Do NOT pick the winner by `floor MAE` alone. `rank1000` and `balanced1000` score a near-zero floor by construction — that is what full coverage buys, and it proves nothing on its own. A scheme is a candidate only if it is good on BOTH `floor MAE` and `consistency`; the value network has no board input, so a bucket index whose meaning drifts between boards is unusable however fine-grained it is. Higher k additionally thins the training data per bucket, which this bench cannot see — Task 9's actual validation loss is the final arbiter.
 
 - [ ] **Step 5: Commit**
 
@@ -1037,7 +1401,7 @@ git commit -m "feat(bench): rank bucketing schemes against preserved raw samples
 
 ---
 
-### Task 7: Fixed strategy battery
+### Task 8: Fixed strategy battery
 
 Turns "did the bot get better?" into a diff. Each spot records range-weighted action frequencies; anchors are the audit's measurements that must not get worse.
 
@@ -1397,7 +1761,7 @@ git commit -m "feat(eval): add fixed strategy battery with audit-derived anchors
 
 ---
 
-### Task 8: Stream raw samples during training
+### Task 9: Stream raw samples during training
 
 At k=1000 the bucketized tensors for 2.1M turn samples are 46.9 GiB; at k=4000 they are 187.8 GiB and at k=8000, 375.5 GiB. Pre-materializing is what caps the bucket count today. Bucketizing per mini-batch removes the cap and makes changing k a flag.
 
@@ -1696,7 +2060,7 @@ git commit -m "feat(training): bucketize raw samples per mini-batch to lift the 
 
 ## After this plan
 
-The gate for retraining the turn network (spec step 5): the winning scheme from Task 6 must have a lower floor MAE than `baseline`, the resulting validation loss must not be worse than 0.0383, and `scripts/run_battery.py --compare` must show no anchor regressing.
+The gate for retraining the turn network (spec step 5): the winning scheme from Task 7 must have a lower floor MAE than `baseline` without a material drop in cross-board consistency, the resulting validation loss must not be worse than 0.0383, and `scripts/run_battery.py --compare` must show no anchor regressing.
 
 Two follow-on cycles, each needing its own spec:
 
