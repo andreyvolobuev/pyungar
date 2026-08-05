@@ -21,14 +21,27 @@ from deepstack.buckets.bucket_conversion import BucketConversion
 
 
 class RawBucketDataset:
-    """Lazy view over ``{prefix}_*.raw.pt`` that yields trainable batches."""
+    """Lazy view over ``{prefix}_*.raw.pt`` that yields trainable batches.
 
-    def __init__(self, prefix: str, bucket_count: int, device: torch.device):
+    ``extra_prefixes`` folds further raw splits in as if they were part of
+    ``prefix`` — used by the bootstrap path (``validate=False``) to fold a
+    held-out valid split into training instead of holding it out, mirroring
+    ``load_data(require_valid=False)``'s behaviour for the non-streaming
+    path. A prefix that matches no files contributes nothing (no error),
+    same as the non-streaming path treating an absent valid split as "just
+    train on what's there".
+    """
+
+    def __init__(self, prefix: str, bucket_count: int, device: torch.device,
+                 extra_prefixes: list[str] | None = None):
         self.bucket_count = int(bucket_count)
         self.device = device
-        self._files = sorted(glob.glob(prefix + '_*.raw.pt'))
+        prefixes = [prefix] + list(extra_prefixes or [])
+        self._files = sorted(
+            f for p in prefixes for f in glob.glob(p + '_*.raw.pt'))
         if not self._files:
-            raise FileNotFoundError(f'No raw samples at {prefix}_*.raw.pt')
+            patterns = ' or '.join(f'{p}_*.raw.pt' for p in prefixes)
+            raise FileNotFoundError(f'No raw samples at {patterns}')
 
         # (file index, row index) per global sample index. Only the counts are
         # read up front — sample payloads stay on disk until asked for.
@@ -79,7 +92,14 @@ class RawBucketDataset:
 
             board = payload['board'][row].to(torch.long)
             conv = self._conv(board)
-            pot = max(float(payload['pot'][row]), 1.0)
+            # Matches _bucketize_one_file exactly: the clamp guards only the
+            # CFV-normalization divisor (avoids /0 on a degenerate pot); the
+            # input pot feature uses the raw, unclamped pot. Real pot samples
+            # never go below 100 chips, so this is unreachable through real
+            # data, but the two must stay the same quantity as the reference
+            # or "byte-comparable" would quietly stop being true.
+            pot_raw = float(payload['pot'][row])
+            pot_clamped = max(pot_raw, 1.0)
 
             for player, (range_key, cfv_key) in enumerate(
                     (('p1_range', 'p1_cfv'), ('p2_range', 'p2_cfv'))):
@@ -91,9 +111,9 @@ class RawBucketDataset:
                 inputs[out_row, lo:hi] = conv.card_range_to_bucket_range(
                     card_range).to(self.device)
                 targets[out_row, lo:hi] = conv.card_value_to_bucket_value(
-                    card_cfv / pot, card_range).to(self.device)
+                    card_cfv / pot_clamped, card_range).to(self.device)
 
-            inputs[out_row, -1] = pot / settings.stack
+            inputs[out_row, -1] = pot_raw / settings.stack
             mask[out_row] = conv.get_possible_bucket_mask().repeat(
                 settings.player_count).to(self.device)
 

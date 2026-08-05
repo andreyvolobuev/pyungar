@@ -160,12 +160,28 @@ def train(street: int, data_dir: str = settings.train_data_directory,
 
     if use_raw:
         from deepstack.training.raw_dataset import RawBucketDataset
-        train_source = RawBucketDataset(
-            os.path.join(data_dir, f'{street_name}_train'), bc, device)
-        valid_source = RawBucketDataset(
-            os.path.join(data_dir, f'{street_name}_valid'), bc, device)
-        print(f'Streaming raw samples: {len(train_source)} train, '
-              f'{len(valid_source)} valid (bucketized per mini-batch)')
+        train_prefix = os.path.join(data_dir, f'{street_name}_train')
+        valid_prefix = os.path.join(data_dir, f'{street_name}_valid')
+        if validate:
+            train_source = RawBucketDataset(train_prefix, bc, device)
+            valid_source = RawBucketDataset(valid_prefix, bc, device)
+            print(f'Streaming raw samples: {len(train_source)} train, '
+                  f'{len(valid_source)} valid (bucketized per mini-batch)')
+        else:
+            # Bootstrap: fold any valid raws into training instead of
+            # holding them out — mirrors load_data(require_valid=False) for
+            # the non-streaming path. Must NOT construct a separate
+            # valid_source here: a valid split existing on disk (the normal
+            # state after any earlier make_valid_split) is exactly the
+            # unconditional-construction bug this branch exists to avoid —
+            # it would silently turn --no-valid into held-out validation.
+            train_source = RawBucketDataset(train_prefix, bc, device,
+                                            extra_prefixes=[valid_prefix])
+            valid_source = None
+            print(f'Streaming raw samples: {len(train_source)} train '
+                  f'(bootstrap — any valid raws folded in, bucketized per '
+                  f'mini-batch)')
+            print('Validation samples: 0 (no held-out validation — all data used for training)')
     else:
         train_source = valid_source = None
 
