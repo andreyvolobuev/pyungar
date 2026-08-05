@@ -1,0 +1,1683 @@
+# Abstraction & Evaluation Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Make the bot's card abstraction measurable and improvable without ever re-solving the 2-month turn dataset, and fix three code defects found by the audit.
+
+**Architecture:** The 2.1M preserved raw samples are card-level (`board, p1_range, p2_range, p1_cfv, p2_cfv, pot`) and therefore accept any bucketing scheme. A new offline bench measures, for a candidate scheme, the error a *perfect* network would still suffer — so schemes get ranked in minutes instead of GPU-days. A new streaming dataset bucketizes per mini-batch, removing the disk ceiling that makes k>1000 impossible today. A fixed strategy battery turns "did the bot get better?" into a diffable number.
+
+**Tech Stack:** Python 3.11, PyTorch 2.10 (MPS on this laptop), numpy, pytest. No new dependencies.
+
+## Global Constraints
+
+- Working directory for every command is the repo root (`pyungar/`). `settings.py` resolves `data/` relatively; another CWD silently reads the wrong files.
+- Run Python as `PYTHONPATH=. venv/bin/python ...`. The venv has no editable install.
+- Import by full path (`from deepstack.solver import lookahead`). `deepstack/__init__.py` stays empty.
+- Turn training data is **never** regenerated. Any change to bucketing is applied by re-projecting existing `*.raw.pt`.
+- Pot normalization is `pot / 20000` and `pot = min(bets)` everywhere. Do not introduce a second convention.
+- Bet sizes are integer chip amounts, not floats.
+- Never mutate `settings.cfr_iters` / `settings.cfr_skip_iters` at module import without restoring them.
+- Existing behaviour at `bucket_count = 1000` must stay bit-identical unless a task explicitly changes it.
+
+## File Structure
+
+**Create:**
+- `deepstack/eval/__init__.py` — empty package marker.
+- `deepstack/eval/abstraction.py` — the bucketing-floor metric. Pure function over one raw sample; no I/O, no CLI.
+- `deepstack/eval/battery.py` — spot definitions + measurement of range-weighted action frequencies. No I/O.
+- `deepstack/training/raw_dataset.py` — lazy raw-batch reader that bucketizes per mini-batch.
+- `bench/abstraction_floor.py` — CLI driving `eval/abstraction.py` across candidate schemes.
+- `scripts/inventory_raw.py` — read-only report over `data/train_samples/*.raw.pt`.
+- `scripts/run_battery.py` — CLI driving `eval/battery.py`, writes/diffs a JSON baseline.
+- `tests/test_warm_start_units.py`, `tests/test_player_node_state.py`, `tests/test_abstraction_floor.py`, `tests/test_raw_dataset.py`, `tests/test_battery.py`.
+
+**Modify:**
+- `deepstack/solver/lookahead.py` — add `_to_follow_through_units`, use it in `_compute` (lines 586-607).
+- `deepstack/play/player.py:74-87` — extract `_build_node`, accept raise-legality state.
+- `deepstack/play/game_manager.py:262-268, 186-188` — pass that state through.
+- `tests/test_resolve_position.py`, `tests/test_chance_action_cfv.py` — restore settings on teardown.
+- `deepstack/training/train.py` — optional streaming path.
+
+Boundaries: every `deepstack/eval/*` module is pure computation and is unit-testable without models or data files; every `scripts/*` and `bench/*` file is a thin CLI over it. That split is what makes the metric testable at all.
+
+---
+
+### Task 1: Stop test modules leaking CFR settings
+
+**Files:**
+- Modify: `tests/test_resolve_position.py:31-32`
+- Modify: `tests/test_chance_action_cfv.py:36-38`
+
+**Interfaces:**
+- Consumes: nothing.
+- Produces: nothing importable. Guarantees `settings.cfr_iters == {0:1000, 1:1000, 2:1000, 3:2000}` after any test module finishes.
+
+- [ ] **Step 1: Reproduce the failure**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_resolve_position.py tests/test_table_s3_actions.py -q`
+Expected: FAIL in `test_remaining_actions_and_iterations` with `{2: 50} != {2: 1000}`.
+
+- [ ] **Step 2: Add snapshot + teardown to `tests/test_resolve_position.py`**
+
+Replace lines 31-32:
+
+```python
+# Lowered for speed — this module only checks position bookkeeping, not
+# convergence. pytest imports every test module into ONE process, so the
+# override must be undone in teardown_module or it poisons every module
+# collected afterwards (that is what broke test_table_s3_actions).
+_SAVED_CFR_ITERS = dict(settings.cfr_iters)
+_SAVED_CFR_SKIP_ITERS = dict(settings.cfr_skip_iters)
+
+settings.cfr_iters[settings.TURN] = 50
+settings.cfr_skip_iters[settings.TURN] = 25
+
+
+def teardown_module(_module):
+    settings.cfr_iters.clear()
+    settings.cfr_iters.update(_SAVED_CFR_ITERS)
+    settings.cfr_skip_iters.clear()
+    settings.cfr_skip_iters.update(_SAVED_CFR_SKIP_ITERS)
+```
+
+- [ ] **Step 3: Add the same to `tests/test_chance_action_cfv.py`**
+
+Replace lines 36-38:
+
+```python
+ITERS, SKIP = 100, 50
+
+_SAVED_CFR_ITERS = dict(settings.cfr_iters)
+_SAVED_CFR_SKIP_ITERS = dict(settings.cfr_skip_iters)
+
+settings.cfr_iters[settings.TURN] = ITERS
+settings.cfr_skip_iters[settings.TURN] = SKIP
+
+
+def teardown_module(_module):
+    settings.cfr_iters.clear()
+    settings.cfr_iters.update(_SAVED_CFR_ITERS)
+    settings.cfr_skip_iters.clear()
+    settings.cfr_skip_iters.update(_SAVED_CFR_SKIP_ITERS)
+```
+
+- [ ] **Step 4: Verify the pair passes**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_resolve_position.py tests/test_table_s3_actions.py -q`
+Expected: PASS.
+
+- [ ] **Step 5: Verify the whole suite**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/ -q 2>&1 | tail -5`
+Expected: `test_table_s3_actions` no longer appears in failures. Record the remaining failure count — `test_next_round_disk_cache` and `test_bucket_table` are known-broken and out of scope.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add tests/test_resolve_position.py tests/test_chance_action_cfv.py
+git commit -m "fix(tests): restore CFR iteration settings on module teardown"
+```
+
+---
+
+### Task 2: Fix warm-start unit mismatch
+
+The gadget's range is a per-hand follow-through **probability** (all-ones = "always follow", vector sums to the number of valid hands). The warm-start estimate arrives as a probability **distribution** (sums to 1). Blending them unscaled reduces the estimate to noise: measured max of the reconstructed opponent range is 0.101 instead of 1.0.
+
+**Files:**
+- Modify: `deepstack/solver/lookahead.py` (add module-level helper; edit `_compute` lines 586-607)
+- Test: `tests/test_warm_start_units.py`
+
+**Interfaces:**
+- Consumes: `card_tools.get_possible_hand_indexes(board) -> (1326,) float mask`, `card_tools.get_uniform_range(board) -> (1326,) distribution`.
+- Produces: `lookahead._to_follow_through_units(range_estimate: torch.Tensor, board: Optional[torch.Tensor]) -> torch.Tensor` — same shape, values in [0, 1], zero on blocked hands.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_warm_start_units.py`:
+
+```python
+"""The warm-start range must live on the gadget's scale, not the range's.
+
+CFRDGadget.compute_opponent_range returns a per-hand follow-through
+probability: "always follow" is 1.0 per valid hand. The estimate handed to
+warm start is a distribution over hands (sums to 1, ~0.00085 per hand).
+Blending them unscaled made the estimate contribute nothing.
+"""
+
+import os
+import sys
+
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from deepstack import settings
+from deepstack.cards import card_tools
+from deepstack.solver import lookahead
+
+
+def test_uniform_estimate_maps_to_always_follow():
+    board = card_tools.string_to_board('Kd8s3h')
+    mask = card_tools.get_possible_hand_indexes(board)
+    uniform = card_tools.get_uniform_range(board)
+
+    scaled = lookahead._to_follow_through_units(uniform, board)
+
+    assert torch.allclose(scaled, mask, atol=1e-4), (
+        f'uniform estimate must become all-ones on valid hands, '
+        f'got max={scaled.max().item()}')
+
+
+def test_blocked_hands_stay_zero():
+    board = card_tools.string_to_board('Kd8s3h')
+    mask = card_tools.get_possible_hand_indexes(board)
+    uniform = card_tools.get_uniform_range(board)
+
+    scaled = lookahead._to_follow_through_units(uniform, board)
+
+    assert scaled[mask == 0].abs().max().item() == 0.0
+
+
+def test_concentrated_estimate_clamped_to_probability():
+    board = card_tools.string_to_board('Kd8s3h')
+    estimate = torch.zeros(card_tools.HAND_COUNT,
+                           dtype=settings.dtype, device=settings.device)
+    valid = torch.nonzero(
+        card_tools.get_possible_hand_indexes(board)).flatten()
+    estimate[valid[0]] = 1.0  # all mass on a single hand
+
+    scaled = lookahead._to_follow_through_units(estimate, board)
+
+    assert scaled.max().item() <= 1.0 + 1e-6
+    assert scaled[valid[0]].item() > 0.99
+```
+
+- [ ] **Step 2: Run it to confirm it fails**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_warm_start_units.py -q`
+Expected: FAIL with `AttributeError: module 'deepstack.solver.lookahead' has no attribute '_to_follow_through_units'`.
+
+- [ ] **Step 3: Add the helper to `deepstack/solver/lookahead.py`**
+
+Insert after the cache helpers (after `_bucket_te_cache_put`, around line 92):
+
+```python
+def _to_follow_through_units(range_estimate: torch.Tensor,
+                             board: Optional[torch.Tensor]) -> torch.Tensor:
+    """Rescale a range DISTRIBUTION onto the gadget's per-hand scale.
+
+    CFRDGadget.compute_opponent_range returns a per-hand follow-through
+    PROBABILITY, so "no information" is 1.0 for every valid hand and the
+    vector sums to the number of valid hands. The warm-start estimate arrives
+    normalized as a distribution (sums to 1). Multiplying by the valid-hand
+    count puts a uniform estimate at exactly 1.0 per hand; without it the
+    estimate is ~1/1176 of the gadget's scale and blending silently discards
+    it (Supplement, "Opponent range warm-start").
+    """
+    mask = card_tools.get_possible_hand_indexes(board)
+    n_valid = mask.sum().clamp(min=1.0)
+    return (range_estimate * n_valid).clamp(min=0.0, max=1.0) * mask
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_warm_start_units.py -q`
+Expected: 3 passed.
+
+- [ ] **Step 5: Use the helper in `_compute`**
+
+In `deepstack/solver/lookahead.py`, replace lines 586-593:
+
+```python
+        warm_mode = getattr(self, '_warm_start_mode', 'none')
+        warm_range = getattr(self, '_warm_start_range', None)
+        if warm_range is not None:
+            warm_range = _to_follow_through_units(warm_range, self.tree.board)
+
+        if warm_mode == 'conservative' and self.gadget is not None and warm_range is not None:
+            b = settings.warm_start_b
+            # "Uniform" in follow-through units is always-follow, not 1/N.
+            always_follow = card_tools.get_possible_hand_indexes(self.tree.board)
+            blended = (b * warm_range + (1 - b) * always_follow).clamp(max=1.0)
+            self.gadget.set_warm_start_range(blended)
+```
+
+The aggressive branch at lines 602-605 needs no edit — `warm_range` is now already on the gadget's scale.
+
+- [ ] **Step 6: Add the integration regression test**
+
+Append to `tests/test_warm_start_units.py`:
+
+```python
+def test_aggressive_warm_start_reconstructs_a_real_range():
+    """Regression: the reconstructed opponent range topped out at ~0.10.
+
+    Solved on the river so the test needs no neural network and stays fast.
+    """
+    from deepstack.solver.resolving import Resolving
+    from deepstack.solver.tree_builder import Node
+    from deepstack.settings import Players
+
+    board = card_tools.string_to_board('Kd8s3h2c9d')
+    node = Node()
+    node.board = board
+    node.street = settings.RIVER
+    node.current_player = Players.P2
+    node.bets = torch.tensor([600.0, 600.0], dtype=settings.dtype,
+                             device=settings.device)
+    node.num_actions_this_round = 0
+
+    player_range = card_tools.get_uniform_range(board)
+    opponent_cfvs = torch.zeros(card_tools.HAND_COUNT,
+                                dtype=settings.dtype, device=settings.device)
+
+    resolving = Resolving(force_hand_level=True, use_native=False)
+    resolving.resolve(node, player_range, opponent_cfvs,
+                      warm_start_mode='aggressive',
+                      warm_start_range=card_tools.get_uniform_range(board))
+
+    opponent_range = resolving.get_opponent_range()
+    assert opponent_range.max().item() > 0.5, (
+        f'opponent range collapsed to {opponent_range.max().item():.3f}; '
+        f'warm start is still being blended in distribution units')
+```
+
+- [ ] **Step 7: Run it**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_warm_start_units.py -q`
+Expected: 4 passed.
+
+- [ ] **Step 8: Verify nothing else regressed**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/ -q 2>&1 | tail -5`
+Expected: same failure count as recorded at the end of Task 1.
+
+- [ ] **Step 9: Commit**
+
+```bash
+git add deepstack/solver/lookahead.py tests/test_warm_start_units.py
+git commit -m "fix(solver): put warm-start range on the gadget's follow-through scale"
+```
+
+---
+
+### Task 3: Carry raise-legality state through `DeepStackPlayer.act`
+
+`play/player.py` leaves `last_full_raise_size` and `acted_since_last_full_raise` at their `Node()` defaults, so the terminal and ACPC front ends model a reopened pot after a short all-in. `services/bot/engines.state_to_node` gets this right; the two front ends must agree.
+
+**Files:**
+- Modify: `deepstack/play/player.py:74-87`
+- Modify: `deepstack/play/game_manager.py:186-188` and `:262-268`
+- Test: `tests/test_player_node_state.py`
+
+**Interfaces:**
+- Consumes: `settings.big_blind`, `BetSizing.get_possible_bets(node)`.
+- Produces: `DeepStackPlayer._build_node(board, bets, street, current_player, num_actions_this_round, last_full_raise_size, acted_since_last_full_raise) -> Node`. Both extra arguments accept `None` and then fall back to `settings.big_blind` / `[False, False]`.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_player_node_state.py`:
+
+```python
+"""A short all-in does not reopen betting — the node must say so.
+
+P1 bets to 1000 (a full 900 raise over the 100 big blind). P2 shoves to 1200,
+which is only a 200 increment: not a full raise. P1 has already acted since
+the last full raise, so P1 may only call or fold. With the Node() defaults
+(min raise = BB, nobody has acted) the tree would offer P1 a re-raise.
+"""
+
+import os
+import sys
+
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from deepstack import settings
+from deepstack.settings import Players
+from deepstack.play.player import DeepStackPlayer
+from deepstack.solver.bet_sizing import BetSizing
+
+
+def test_short_all_in_does_not_reopen_betting():
+    node = DeepStackPlayer._build_node(
+        board=[],
+        bets=[1000, 1200],
+        street=settings.PREFLOP,
+        current_player=Players.P1,
+        num_actions_this_round=2,
+        last_full_raise_size=900.0,
+        acted_since_last_full_raise=[True, False],
+    )
+
+    assert BetSizing().get_possible_bets(node).numel() == 0
+
+
+def test_defaults_match_previous_behaviour():
+    node = DeepStackPlayer._build_node(
+        board=[],
+        bets=[50, 100],
+        street=settings.PREFLOP,
+        current_player=Players.P1,
+        num_actions_this_round=0,
+    )
+
+    assert node.last_full_raise_size == float(settings.big_blind)
+    assert node.acted_since_last_full_raise == [False, False]
+
+
+def test_matches_bot_service_node():
+    """The two front ends must build the same root for the same state."""
+    from deepstack.services.bot.engines import state_to_node
+    from deepstack.services.bot.hand_replay import replay_hand
+
+    state = replay_hand([], [
+        {'actor': Players.P1, 'action': 'raise', 'amount': 1000},
+        {'actor': Players.P2, 'action': 'raise', 'amount': 1200},
+    ])
+    service_node = state_to_node(state)
+
+    player_node = DeepStackPlayer._build_node(
+        board=[],
+        bets=list(state.bets),
+        street=state.street,
+        current_player=state.current_player,
+        num_actions_this_round=state.num_actions_this_round,
+        last_full_raise_size=state.last_full_raise_size,
+        acted_since_last_full_raise=list(state.acted_since_last_full_raise),
+    )
+
+    assert player_node.last_full_raise_size == service_node.last_full_raise_size
+    assert (player_node.acted_since_last_full_raise
+            == service_node.acted_since_last_full_raise)
+    assert torch.allclose(player_node.bets, service_node.bets)
+```
+
+- [ ] **Step 2: Run it to confirm it fails**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_player_node_state.py -q`
+Expected: FAIL with `AttributeError: type object 'DeepStackPlayer' has no attribute '_build_node'`.
+
+- [ ] **Step 3: Replace `DeepStackPlayer.act` in `deepstack/play/player.py`**
+
+Replace lines 74-87 with:
+
+```python
+    @staticmethod
+    def _build_node(board: list, bets: list, street: int,
+                    current_player: int,
+                    num_actions_this_round: int = 0,
+                    last_full_raise_size: float = None,
+                    acted_since_last_full_raise: list = None) -> Node:
+        """Lookahead root for a public state.
+
+        The last two arguments carry no-limit raise legality. Leaving them at
+        the Node() defaults claims the pot is always reopened and the minimum
+        raise is always one big blind, which is wrong after a short all-in.
+        services/bot/engines.state_to_node builds the same node from a
+        replayed state; the two must not diverge.
+        """
+        node = Node()
+        node.board = card_tools.canonicalize_board(
+            torch.tensor(board, dtype=torch.long))
+        node.street = street
+        node.current_player = current_player
+        node.bets = torch.tensor(bets, dtype=settings.dtype,
+                                 device=settings.device)
+        node.terminal = False
+        node.num_actions_this_round = int(num_actions_this_round)
+        node.last_full_raise_size = float(
+            settings.big_blind if last_full_raise_size is None
+            else last_full_raise_size)
+        node.acted_since_last_full_raise = (
+            [False, False] if acted_since_last_full_raise is None
+            else [bool(x) for x in acted_since_last_full_raise])
+        return node
+
+    def act(self, board: list, bets: list, street: int,
+            current_player: int,
+            num_actions_this_round: int = 0,
+            last_full_raise_size: float = None,
+            acted_since_last_full_raise: list = None) -> dict:
+        assert current_player == self.position, \
+            f"Not our turn: current_player={current_player}, position={self.position}"
+
+        node = self._build_node(board, bets, street, current_player,
+                                num_actions_this_round,
+                                last_full_raise_size,
+                                acted_since_last_full_raise)
+        return self.resolver.compute_action(node)
+```
+
+- [ ] **Step 4: Run the test to verify it passes**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_player_node_state.py -q`
+Expected: 3 passed.
+
+- [ ] **Step 5: Pass the state from `game_manager`**
+
+In `deepstack/play/game_manager.py`, replace the `act` call at lines 262-268:
+
+```python
+        action = players[cp].act(
+            board=game.board,
+            bets=bets_list,
+            street=game.street,
+            current_player=cp,
+            num_actions_this_round=game.actions_this_street,
+            last_full_raise_size=game.last_full_raise_size,
+            acted_since_last_full_raise=[
+                game.acted_since_last_full_raise[Players.P1],
+                game.acted_since_last_full_raise[Players.P2],
+            ],
+        )
+```
+
+And widen `HumanPlayer.act` at lines 186-188 so it accepts them:
+
+```python
+    def act(self, board, bets, street, current_player,
+            num_actions_this_round: int = 0,
+            last_full_raise_size: float = None,
+            acted_since_last_full_raise: list = None) -> dict:
+```
+
+- [ ] **Step 6: Verify self-play still runs end to end**
+
+Run: `PYTHONPATH=. venv/bin/python scripts/play.py --mode selfplay --hands 1 2>&1 | tail -12`
+Expected: one hand completes with a `Result:` line and no traceback.
+
+- [ ] **Step 7: Verify the suite**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/ -q 2>&1 | tail -5`
+Expected: same failure count as Task 1.
+
+- [ ] **Step 8: Commit**
+
+```bash
+git add deepstack/play/player.py deepstack/play/game_manager.py tests/test_player_node_state.py
+git commit -m "fix(play): carry raise-legality state into the lookahead root"
+```
+
+---
+
+### Task 4: Raw-sample inventory report
+
+**Files:**
+- Create: `scripts/inventory_raw.py`
+
+**Interfaces:**
+- Consumes: `data_generation.iter_raw_batches(prefix) -> Iterator[(path, dict)]` where the dict has keys `board, p1_range, p2_range, p1_cfv, p2_cfv, pot`; `bucketer.centroids_path(street)`.
+- Produces: a printed report only. No importable API, no files written.
+
+- [ ] **Step 1: Write the script**
+
+Create `scripts/inventory_raw.py`:
+
+```python
+#!/usr/bin/env python3
+"""Read-only inventory of the raw CFR samples.
+
+Answers the questions the improvement plan depends on: how many samples
+actually exist, how many distinct boards they cover, whether the pot
+intervals are covered evenly, whether any board appears in BOTH the train and
+valid split (which would make every reported validation loss optimistic), and
+what the current bucket centroids were fit with.
+
+    PYTHONPATH=. venv/bin/python scripts/inventory_raw.py --street turn
+"""
+
+import argparse
+import os
+import sys
+from collections import Counter
+
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from deepstack import settings
+from deepstack.buckets import bucketer
+from deepstack.datagen.data_generation import iter_raw_batches
+
+_STREETS = {'flop': settings.FLOP, 'turn': settings.TURN}
+_POT_EDGES = [100, 200, 400, 2000, 6000, 19951]
+
+
+def _scan(prefix):
+    """-> (n_samples, board_keys set, pot Counter over _POT_EDGES bins)."""
+    n = 0
+    boards = set()
+    pots = Counter()
+    for _path, d in iter_raw_batches(prefix):
+        n += int(d['pot'].shape[0])
+        for row in d['board']:
+            boards.add(tuple(int(c) for c in row.tolist()))
+        for p in d['pot'].tolist():
+            idx = int(np.searchsorted(_POT_EDGES, p, side='right')) - 1
+            pots[max(0, min(idx, len(_POT_EDGES) - 2))] += 1
+    return n, boards, pots
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--street', choices=sorted(_STREETS), required=True)
+    p.add_argument('--data-dir', default=settings.train_data_directory)
+    args = p.parse_args()
+
+    street = _STREETS[args.street]
+    print(f'=== raw inventory: {args.street} ===')
+
+    splits = {}
+    for split in ('train', 'valid'):
+        prefix = os.path.join(args.data_dir, f'{args.street}_{split}')
+        n, boards, pots = _scan(prefix)
+        splits[split] = (n, boards)
+        print(f'\n[{split}] {n} samples over {len(boards)} distinct boards')
+        if n:
+            for i in range(len(_POT_EDGES) - 1):
+                lo, hi = _POT_EDGES[i], _POT_EDGES[i + 1]
+                print(f'    pot [{lo:5d}, {hi:5d}): {pots[i]:8d} '
+                      f'({100.0 * pots[i] / n:5.1f} %)')
+
+    overlap = splits['train'][1] & splits['valid'][1]
+    total = splits['train'][0] + splits['valid'][0]
+    print(f'\ntotal samples: {total}')
+    if overlap:
+        print(f'*** LEAKAGE: {len(overlap)} boards appear in BOTH splits; '
+              f'every reported validation loss is optimistic ***')
+    else:
+        print('board split is clean: no board appears in both splits')
+
+    path = bucketer.centroids_path(street)
+    if os.path.exists(path):
+        d = np.load(path)
+        print(f'\ncentroids {path}')
+        print(f'    shape={d["centroids"].shape} k={int(d["k"][0])} '
+              f'n_bins={int(d["n_bins"][0])} seed={int(d["seed"][0])}')
+        print('    NOTE: the fit board set is not recorded in the file. If '
+              'these were fit with the default --n-boards 200 random boards '
+              'rather than --all-canonical, refitting is a cheap first '
+              'candidate scheme.')
+    else:
+        print(f'\nno centroids at {path}')
+
+
+if __name__ == '__main__':
+    main()
+```
+
+- [ ] **Step 2: Run it against whatever raws are present**
+
+Run: `PYTHONPATH=. venv/bin/python scripts/inventory_raw.py --street turn`
+Expected: with no raws restored yet, `0 samples over 0 distinct boards` for both splits and a centroid summary. No traceback. Once the 41.6 GiB of turn raws are restored, re-run and record the real numbers — they are the input to the Task 6 gate.
+
+- [ ] **Step 3: Commit**
+
+```bash
+git add scripts/inventory_raw.py
+git commit -m "feat(eval): add read-only raw sample inventory report"
+```
+
+---
+
+### Task 5: Bucketing-floor metric
+
+The error a **perfect** network still suffers under a given bucketing: collapse card-level CFVs to bucket values, broadcast back, compare. Measured in *card* space — the network's own validation loss lives in *bucket* space, where a perfect net is zero by construction, so the two are separate additive contributions and must not be compared to each other.
+
+**Files:**
+- Create: `deepstack/eval/__init__.py` (empty)
+- Create: `deepstack/eval/abstraction.py`
+- Test: `tests/test_abstraction_floor.py`
+
+**Interfaces:**
+- Consumes: `BucketConversion(bucket_count).set_board(board)`, `.card_value_to_bucket_value(card_value, card_range)`, `.bucket_value_to_card_value(bucket_value)`; `card_tools.get_possible_hand_indexes(board)`.
+- Produces:
+  - `deepstack.eval.abstraction.sample_floor(conv, board, ranges, cfvs, pot) -> dict` with keys `mae`, `huber`, `n_hands`, all pot-normalized floats.
+  - `deepstack.eval.abstraction.board_coverage(board, bucket_count) -> dict` with keys `distinct`, `max_hands_per_bucket`, `n_hands`.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_abstraction_floor.py`:
+
+```python
+"""The bucketing floor is the error a perfect network cannot avoid."""
+
+import os
+import sys
+
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from deepstack import settings
+from deepstack.cards import card_tools
+from deepstack.buckets.bucket_conversion import BucketConversion
+from deepstack.eval import abstraction
+
+
+def _fixture(board):
+    conv = BucketConversion(bucket_count=settings.bucket_count)
+    conv.set_board(board)
+    mask = card_tools.get_possible_hand_indexes(board)
+    ranges = torch.stack([card_tools.get_uniform_range(board)] * 2)
+    return conv, mask, ranges
+
+
+def test_constant_values_have_zero_floor():
+    """Every hand sharing one value is representable by any bucketing."""
+    board = card_tools.string_to_board('Kd8s3h2c')
+    conv, mask, ranges = _fixture(board)
+    cfvs = torch.stack([mask * 7.0, mask * -7.0])
+
+    out = abstraction.sample_floor(conv, board, ranges, cfvs, pot=600.0)
+
+    assert out['mae'] < 1e-5, f"expected 0, got {out['mae']}"
+
+
+def test_hand_dependent_values_have_positive_floor():
+    """Values that vary inside a bucket cannot survive the round trip."""
+    board = card_tools.string_to_board('Kd8s3h2c')
+    conv, mask, ranges = _fixture(board)
+    varying = torch.arange(card_tools.HAND_COUNT, dtype=settings.dtype,
+                           device=settings.device) * mask
+    cfvs = torch.stack([varying, -varying])
+
+    out = abstraction.sample_floor(conv, board, ranges, cfvs, pot=600.0)
+
+    assert out['mae'] > 0.0
+    assert out['n_hands'] == int(mask.sum().item())
+
+
+def test_coverage_reports_reachable_buckets():
+    board = card_tools.string_to_board('Kd8s3h2c')
+
+    out = abstraction.board_coverage(board, settings.bucket_count)
+
+    assert 0 < out['distinct'] <= settings.bucket_count
+    assert out['max_hands_per_bucket'] >= 1
+    assert out['n_hands'] == int(
+        card_tools.get_possible_hand_indexes(board).sum().item())
+```
+
+- [ ] **Step 2: Run it to confirm it fails**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_abstraction_floor.py -q`
+Expected: FAIL with `ModuleNotFoundError: No module named 'deepstack.eval'`.
+
+- [ ] **Step 3: Create the package marker**
+
+Create `deepstack/eval/__init__.py` as an empty file. (Every subpackage imports `settings`; an eager import here would close a cycle — keep it empty, same rule as `deepstack/__init__.py`.)
+
+- [ ] **Step 4: Write the implementation**
+
+Create `deepstack/eval/abstraction.py`:
+
+```python
+"""How much accuracy a bucketing scheme throws away, before any training.
+
+The value network predicts BUCKET counterfactual values; the solver consumes
+CARD values, obtained by broadcasting each bucket's value back to its member
+hands. Any variation between hands sharing a bucket is therefore lost no
+matter how good the network is. This module measures exactly that loss, so
+candidate bucketing schemes can be ranked against preserved raw samples
+without training anything.
+
+The number is NOT comparable to the network's validation loss: that one is
+measured in bucket space, where a perfect network scores zero by
+construction. These are two separate contributions to the error the solver
+actually sees.
+"""
+
+import torch
+
+from deepstack import settings
+from deepstack.cards import card_tools
+from deepstack.buckets import bucketer
+
+_HUBER = torch.nn.SmoothL1Loss(reduction='none')
+
+
+def sample_floor(conv, board: torch.Tensor, ranges: torch.Tensor,
+                 cfvs: torch.Tensor, pot: float) -> dict:
+    """Round-trip error for one raw sample, in units of the pot.
+
+    Args:
+        conv: a BucketConversion already set to ``board``.
+        board: (n_board_cards,) long tensor.
+        ranges: (2, 1326) card-level ranges, as stored in the raw sample.
+        cfvs: (2, 1326) card-level counterfactual values in chips.
+        pot: min(bets) for the sample, in chips.
+
+    Returns:
+        {'mae', 'huber', 'n_hands'} — mae and huber are pot-normalized.
+    """
+    mask = card_tools.get_possible_hand_indexes(board)
+    valid = mask > 0
+    n_hands = int(valid.sum().item())
+    if n_hands == 0:
+        return {'mae': 0.0, 'huber': 0.0, 'n_hands': 0}
+
+    scale = max(float(pot), 1.0)
+    mae_sum = 0.0
+    huber_sum = 0.0
+    for player in range(settings.player_count):
+        true_values = cfvs[player] / scale
+        # Exactly the projection bucketize_samples.py applies to targets.
+        bucket_values = conv.card_value_to_bucket_value(true_values,
+                                                        ranges[player])
+        # Exactly what the solver does with a network's output.
+        round_tripped = conv.bucket_value_to_card_value(bucket_values)
+
+        error = (round_tripped - true_values)[valid]
+        mae_sum += error.abs().mean().item()
+        huber_sum += _HUBER(round_tripped[valid],
+                            true_values[valid]).mean().item()
+
+    return {
+        'mae': mae_sum / settings.player_count,
+        'huber': huber_sum / settings.player_count,
+        'n_hands': n_hands,
+    }
+
+
+def board_coverage(board: torch.Tensor, bucket_count: int) -> dict:
+    """How much of the bucket space this board can actually reach.
+
+    A scheme with 1000 buckets that only ever reaches 82 of them on a given
+    board has an effective resolution of 82, and hands crowded into one
+    bucket are forced to share a single value.
+    """
+    buckets = bucketer.compute_buckets(board)
+    valid = buckets[buckets >= 0].to(torch.long)
+    if valid.numel() == 0:
+        return {'distinct': 0, 'max_hands_per_bucket': 0, 'n_hands': 0}
+    counts = torch.bincount(valid, minlength=bucket_count)
+    populated = counts[counts > 0]
+    return {
+        'distinct': int(populated.numel()),
+        'max_hands_per_bucket': int(populated.max().item()),
+        'n_hands': int(valid.numel()),
+    }
+```
+
+- [ ] **Step 5: Run the tests to verify they pass**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_abstraction_floor.py -q`
+Expected: 3 passed.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add deepstack/eval/__init__.py deepstack/eval/abstraction.py tests/test_abstraction_floor.py
+git commit -m "feat(eval): measure the accuracy a bucketing scheme discards"
+```
+
+---
+
+### Task 6: Abstraction bench CLI
+
+Ranks candidate schemes against preserved raws. A scheme is a directory holding `{street}_centroids.npz` plus a bucket count; the bench points `settings.bucket_directory` at it and resets the bucketer caches, so no production code needs a test hook.
+
+**Files:**
+- Create: `bench/abstraction_floor.py`
+
+**Interfaces:**
+- Consumes: `abstraction.sample_floor`, `abstraction.board_coverage`, `data_generation.iter_raw_batches`, `bucketer.reset_centroid_cache()`, `bucketer.reset_bucket_table_cache()`, `bucketer.fit_global_buckets(street, n_boards, max_fit_points, k, all_canonical, save)`.
+- Produces: printed table only.
+
+- [ ] **Step 1: Write the bench**
+
+Create `bench/abstraction_floor.py`:
+
+```python
+#!/usr/bin/env python3
+"""Rank bucketing schemes on preserved raw samples — no training required.
+
+Each scheme is fit (or reused) into its own scratch directory, then scored on
+a held-out slice of raw samples. Reports the round-trip error a perfect
+network could not avoid, plus how much of the bucket space each board reaches.
+
+    PYTHONPATH=. venv/bin/python bench/abstraction_floor.py \
+        --street turn --samples 400 --schemes baseline,canonical,k2000
+
+Schemes:
+    baseline   the centroids currently in data/buckets (no refit)
+    canonical  k=1000 refit over all canonical boards instead of 200 random
+    kNNNN      refit with k=NNNN over all canonical boards
+"""
+
+import argparse
+import os
+import shutil
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from deepstack import settings
+from deepstack.buckets import bucketer
+from deepstack.buckets.bucket_conversion import BucketConversion
+from deepstack.cards import card_tools
+from deepstack.datagen.data_generation import iter_raw_batches
+from deepstack.eval import abstraction
+
+_STREETS = {'flop': settings.FLOP, 'turn': settings.TURN}
+_SCRATCH = 'data/cache/abstraction_bench'
+
+
+def _load_samples(prefix, limit):
+    """-> list of (board, ranges (2,1326), cfvs (2,1326), pot)."""
+    import torch
+    out = []
+    for _path, d in iter_raw_batches(prefix):
+        n = int(d['pot'].shape[0])
+        for i in range(n):
+            board = d['board'][i].to(torch.long)
+            ranges = torch.stack([d['p1_range'][i], d['p2_range'][i]]).to(
+                settings.device, settings.dtype)
+            cfvs = torch.stack([d['p1_cfv'][i], d['p2_cfv'][i]]).to(
+                settings.device, settings.dtype)
+            out.append((board, ranges, cfvs, float(d['pot'][i])))
+            if len(out) >= limit:
+                return out
+    return out
+
+
+def _activate(scheme_dir, bucket_count):
+    """Point the whole bucketing stack at one scheme."""
+    settings.bucket_directory = scheme_dir
+    settings.bucket_count = bucket_count
+    bucketer.BUCKET_COUNT = bucket_count
+    bucketer.reset_centroid_cache()
+    bucketer.reset_bucket_table_cache()
+
+
+def _prepare(scheme, street, street_name):
+    """-> (scheme_dir, bucket_count). Fits centroids if the scheme needs it."""
+    if scheme == 'baseline':
+        return 'data/buckets/', 1000
+
+    scheme_dir = os.path.join(_SCRATCH, scheme) + os.sep
+    k = 1000 if scheme == 'canonical' else int(scheme[1:])
+    target = os.path.join(scheme_dir, f'{street_name}_centroids.npz')
+    if os.path.exists(target):
+        print(f'  reusing {target}')
+        return scheme_dir, k
+
+    os.makedirs(scheme_dir, exist_ok=True)
+    _activate(scheme_dir, k)
+    print(f'  fitting k={k} over all canonical {street_name} boards '
+          f'(slow, one-off)...')
+    bucketer.fit_global_buckets(street, k=k, all_canonical=True,
+                                save=True, verbose=True)
+    return scheme_dir, k
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--street', choices=sorted(_STREETS), required=True)
+    p.add_argument('--samples', type=int, default=400)
+    p.add_argument('--schemes', default='baseline,canonical,k2000,k4000')
+    p.add_argument('--data-dir', default=settings.train_data_directory)
+    p.add_argument('--clean', action='store_true',
+                   help='Delete previously fitted scratch centroids first.')
+    args = p.parse_args()
+
+    street = _STREETS[args.street]
+    if args.clean and os.path.isdir(_SCRATCH):
+        shutil.rmtree(_SCRATCH)
+
+    prefix = os.path.join(args.data_dir, f'{args.street}_valid')
+    samples = _load_samples(prefix, args.samples)
+    if not samples:
+        raise SystemExit(
+            f'No raw samples at {prefix}_*.raw.pt. Restore them first; '
+            f'the bench scores schemes against real solved situations.')
+    print(f'scoring {len(samples)} held-out samples\n')
+
+    original_dir = settings.bucket_directory
+    original_k = settings.bucket_count
+    rows = []
+    try:
+        for scheme in args.schemes.split(','):
+            scheme = scheme.strip()
+            if not scheme:
+                continue
+            print(f'--- {scheme} ---')
+            scheme_dir, k = _prepare(scheme, street, args.street)
+            _activate(scheme_dir, k)
+
+            convs = {}
+            mae = huber = 0.0
+            distinct = max_per = 0.0
+            boards_seen = set()
+            for board, ranges, cfvs, pot in samples:
+                key = card_tools.board_to_key(board)
+                conv = convs.get(key)
+                if conv is None:
+                    conv = BucketConversion(bucket_count=k)
+                    conv.set_board(board)
+                    convs[key] = conv
+                    cov = abstraction.board_coverage(board, k)
+                    if key not in boards_seen:
+                        boards_seen.add(key)
+                        distinct += cov['distinct']
+                        max_per += cov['max_hands_per_bucket']
+                out = abstraction.sample_floor(conv, board, ranges, cfvs, pot)
+                mae += out['mae']
+                huber += out['huber']
+
+            n = len(samples)
+            b = max(len(boards_seen), 1)
+            rows.append((scheme, k, mae / n, huber / n, distinct / b, max_per / b))
+    finally:
+        _activate(original_dir, original_k)
+
+    print(f'\n{"scheme":<12}{"k":>7}{"floor MAE":>12}{"floor Huber":>13}'
+          f'{"buckets/board":>15}{"max hands/bkt":>15}')
+    for scheme, k, mae, huber, distinct, max_per in rows:
+        print(f'{scheme:<12}{k:>7}{mae:>12.4f}{huber:>13.5f}'
+              f'{distinct:>15.0f}{max_per:>15.0f}')
+    print('\nfloor is in units of the pot, measured in CARD space; it is not '
+          'comparable to the network validation loss (bucket space).')
+
+
+if __name__ == '__main__':
+    main()
+```
+
+- [ ] **Step 2: Verify it fails cleanly with no data**
+
+Run: `PYTHONPATH=. venv/bin/python bench/abstraction_floor.py --street turn --samples 5 --schemes baseline`
+Expected: `SystemExit` with the "Restore them first" message — not a traceback.
+
+- [ ] **Step 3: Verify against restored raws**
+
+After the turn raws are on disk, run:
+`PYTHONPATH=. venv/bin/python bench/abstraction_floor.py --street turn --samples 400 --schemes baseline`
+Expected: a one-row table. The `buckets/board` column should land near 82 and `floor MAE` in the 0.04–0.15 band — those are the audit's measurements and confirm the bench agrees with them.
+
+- [ ] **Step 4: Run the full sweep and record the winner**
+
+Run: `PYTHONPATH=. venv/bin/python bench/abstraction_floor.py --street turn --samples 400 --schemes baseline,canonical,k2000,k4000,k8000`
+Expected: a five-row table. Record it in the commit message. The winning scheme is the one with the lowest `floor MAE`; note that higher k also thins the training data per bucket, which this bench does not measure — Task 8's actual validation loss is the second half of the gate.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add bench/abstraction_floor.py
+git commit -m "feat(bench): rank bucketing schemes against preserved raw samples"
+```
+
+---
+
+### Task 7: Fixed strategy battery
+
+Turns "did the bot get better?" into a diff. Each spot records range-weighted action frequencies; anchors are the audit's measurements that must not get worse.
+
+**Files:**
+- Create: `deepstack/eval/battery.py`
+- Create: `scripts/run_battery.py`
+- Test: `tests/test_battery.py`
+
+**Interfaces:**
+- Consumes: `DeepStackPlayer`, `ContinualResolving.compute_action`, `Resolving.get_possible_actions()`, `Resolving.resolve_results['strategy'] -> (n_actions, 1326)`.
+- Produces:
+  - `deepstack.eval.battery.SPOTS: list[dict]` — each `{'name': str, 'position': int, 'hole': str, 'line': list[dict], 'decision': dict}`. Every `line` entry and every `decision` is `{'board': str, 'bets': list[int], 'street': int, 'num_actions': int}`; `line` entries additionally carry `'action': int` (a chip amount, or `Actions.fold` / `Actions.ccall`).
+  - `deepstack.eval.battery.action_frequencies(resolving, player_range) -> dict[str, float]` keyed `'fold' | 'call' | 'raise:<amount>'`.
+  - `deepstack.eval.battery.ANCHORS: dict[str, tuple[str, float]]` — spot name → (metric key, upper bound).
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_battery.py`:
+
+```python
+"""Range-weighted action frequencies must be a probability distribution."""
+
+import os
+import sys
+
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from deepstack import settings
+from deepstack.cards import card_tools
+from deepstack.settings import Actions
+from deepstack.eval import battery
+
+
+class _FakeResolving:
+    """Two hands, two actions: fold with the first, call with the second."""
+
+    def __init__(self):
+        n = card_tools.HAND_COUNT
+        strategy = torch.zeros(2, n, dtype=settings.dtype,
+                               device=settings.device)
+        strategy[0, 0] = 1.0
+        strategy[1, 1] = 1.0
+        self.resolve_results = {'strategy': strategy}
+
+    def get_possible_actions(self):
+        return [Actions.fold, Actions.ccall]
+
+
+def test_frequencies_sum_to_one_over_the_range():
+    player_range = torch.zeros(card_tools.HAND_COUNT, dtype=settings.dtype,
+                               device=settings.device)
+    player_range[0] = 0.25
+    player_range[1] = 0.75
+
+    freq = battery.action_frequencies(_FakeResolving(), player_range)
+
+    assert abs(freq['fold'] - 0.25) < 1e-6
+    assert abs(freq['call'] - 0.75) < 1e-6
+    assert abs(sum(freq.values()) - 1.0) < 1e-6
+
+
+def test_every_anchor_names_a_real_spot():
+    names = {spot['name'] for spot in battery.SPOTS}
+    for anchor_name in battery.ANCHORS:
+        assert anchor_name in names, f'anchor {anchor_name} has no spot'
+
+
+def test_every_spot_is_walkable():
+    """A step missing its public state would be silently resolved at the
+    wrong node, so check the schema rather than trusting the literals."""
+    state_keys = {'board', 'bets', 'street', 'num_actions'}
+    for spot in battery.SPOTS:
+        assert state_keys <= set(spot['decision']), spot['name']
+        assert len(spot['hole']) == 4, spot['name']
+        for step in spot['line']:
+            assert state_keys <= set(step), spot['name']
+            assert 'action' in step, spot['name']
+```
+
+- [ ] **Step 2: Run it to confirm it fails**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_battery.py -q`
+Expected: FAIL with `ImportError: cannot import name 'battery'`.
+
+- [ ] **Step 3: Write `deepstack/eval/battery.py`**
+
+```python
+"""A fixed set of spots whose action frequencies are recorded and diffed.
+
+Head-to-head chip results over the hand counts a laptop can play are noise
+(the audit measured the same bot swinging from -1900 to +12600 mbb/hand on
+identical settings). This battery is the fast half of the acceptance gate: it
+cannot prove the bot is strong, but it catches gross regressions in seconds
+and pins the specific defects the audit found.
+
+ANCHORS are upper bounds taken from that audit. They are not equilibrium
+values — they are "this measurably got worse" tripwires.
+"""
+
+import torch
+
+from deepstack import settings
+from deepstack.settings import Players, Actions
+from deepstack.cards import card_tools
+
+_FLOP = 'Kd8s3h'
+_TURN = 'Kd8s3h2c'
+
+
+def _action_key(action: int) -> str:
+    if action == Actions.fold:
+        return 'fold'
+    if action == Actions.ccall:
+        return 'call'
+    return f'raise:{int(action)}'
+
+
+def action_frequencies(resolving, player_range: torch.Tensor) -> dict:
+    """Range-weighted probability of each action at the resolved root.
+
+    The per-hand strategy is what the solver returns; weighting it by the
+    player's own range is what turns it into "how often does this bot fold
+    here", which is the only form comparable across runs.
+    """
+    strategy = resolving.resolve_results['strategy']
+    weights = player_range / player_range.sum().clamp(min=1e-9)
+    freq = (strategy * weights.unsqueeze(0)).sum(dim=1)
+    return {_action_key(a): float(v)
+            for a, v in zip(resolving.get_possible_actions(), freq.tolist())}
+
+
+# Each spot: the bot's seat, its hole cards, the forced decisions it must be
+# walked through first, and the decision to measure. Every step carries its
+# own public state because the line crosses streets — continual re-solving
+# updates different invariants depending on whether the street changed, so a
+# step cannot be described by its action alone.
+#
+# 'preflop raise to 300' means the bot (BB) raised a limp; the opponent
+# calling it is what produces the flop states below.
+_PRE_LIMP = {'board': '', 'bets': [100, 100],
+             'street': settings.PREFLOP, 'num_actions': 1}
+_FLOP_OPEN = {'board': _FLOP, 'bets': [300, 300],
+              'street': settings.FLOP, 'num_actions': 0}
+
+SPOTS = [
+    {
+        'name': 'sb_open',
+        'position': Players.P1,
+        'hole': 'AsKd',
+        'line': [],
+        'decision': {'board': '', 'bets': [50, 100],
+                     'street': settings.PREFLOP, 'num_actions': 0},
+    },
+    {
+        'name': 'bb_vs_limp',
+        'position': Players.P2,
+        'hole': 'AsKd',
+        'line': [],
+        'decision': dict(_PRE_LIMP),
+    },
+    {
+        'name': 'bb_flop_first_to_act',
+        'position': Players.P2,
+        'hole': '7h6h',
+        'line': [dict(_PRE_LIMP, action=300)],
+        'decision': dict(_FLOP_OPEN),
+    },
+    {
+        # Opponent bets 300 into 600: half pot.
+        'name': 'bb_flop_vs_half_pot',
+        'position': Players.P2,
+        'hole': '7h6h',
+        'line': [dict(_PRE_LIMP, action=300),
+                 dict(_FLOP_OPEN, action=Actions.ccall)],
+        'decision': {'board': _FLOP, 'bets': [600, 300],
+                     'street': settings.FLOP, 'num_actions': 1},
+    },
+    {
+        # Opponent bets 1500 into 600: two and a half pots.
+        'name': 'bb_flop_vs_overbet',
+        'position': Players.P2,
+        'hole': '7h6h',
+        'line': [dict(_PRE_LIMP, action=300),
+                 dict(_FLOP_OPEN, action=Actions.ccall)],
+        'decision': {'board': _FLOP, 'bets': [1800, 300],
+                     'street': settings.FLOP, 'num_actions': 1},
+    },
+    {
+        # Flop checked through, so the turn opens at the same bets.
+        'name': 'bb_turn_first_to_act',
+        'position': Players.P2,
+        'hole': '7h6h',
+        'line': [dict(_PRE_LIMP, action=300),
+                 dict(_FLOP_OPEN, action=Actions.ccall)],
+        'decision': {'board': _TURN, 'bets': [300, 300],
+                     'street': settings.TURN, 'num_actions': 0},
+    },
+]
+
+# spot name -> (metric key, upper bound). Sources, all from the 2026-08-05
+# audit of the pre-fix bot:
+#   sb_open fold 8.3 %       — solved HUNL 200bb folds ~0 % from the SB
+#   half-pot fold 37.7 %     — pure-bluff indifference is 300/900 = 33.3 %
+#   overbet fold 75.0 %      — pure-bluff indifference is 1500/2100 = 71.4 %
+ANCHORS = {
+    'sb_open': ('fold', 0.010),
+    'bb_flop_vs_half_pot': ('fold', 0.340),
+    'bb_flop_vs_overbet': ('fold', 0.720),
+}
+```
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_battery.py -q`
+Expected: 3 passed.
+
+- [ ] **Step 5: Write `scripts/run_battery.py`**
+
+```python
+#!/usr/bin/env python3
+"""Measure the bot on the fixed battery; write or diff a JSON baseline.
+
+    PYTHONPATH=. venv/bin/python scripts/run_battery.py --out baseline.json
+    PYTHONPATH=. venv/bin/python scripts/run_battery.py --compare baseline.json
+
+Walks a fresh ContinualResolving through each spot's forced line so the
+per-hand invariants (player range, opponent CFV bound) are the ones real play
+would produce, then records the range-weighted action frequencies at the
+measured decision.
+"""
+
+import argparse
+import json
+import os
+import sys
+import time
+
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from deepstack import settings
+from deepstack.cards import card_tools
+from deepstack.eval import battery
+from deepstack.play.player import DeepStackPlayer
+
+
+def _forced(resolver, node, action):
+    """Resolve, then apply a chosen action, keeping the invariants intact."""
+    node.board = card_tools.canonicalize_board(node.board)
+    resolver._resolve_node(node)
+    resolver.current_opponent_cfvs_bound = resolver.resolving.get_action_cfv(action)
+    resolver.current_opponent_range_estimate = resolver.resolving.get_opponent_range()
+    strategy = resolver.resolving.get_action_strategy(action)
+    resolver.current_player_range = resolver.current_player_range * strategy
+    total = resolver.current_player_range.sum()
+    if total > 1e-9:
+        resolver.current_player_range /= total
+    resolver.decision_id += 1
+    resolver.last_action = action
+    resolver.last_node = node
+
+
+def _node(bot, spot, step):
+    board = [card_tools.string_to_card(step['board'][i:i + 2])
+             for i in range(0, len(step['board']), 2)]
+    return bot._build_node(
+        board=board,
+        bets=step['bets'],
+        street=step['street'],
+        current_player=spot['position'],
+        num_actions_this_round=step['num_actions'])
+
+
+def _measure(bot, spot):
+    hole = [card_tools.string_to_card(spot['hole'][i:i + 2])
+            for i in (0, 2)]
+    bot.start_new_hand(spot['position'], hole)
+    resolver = bot.resolver
+
+    # Each forced step carries its own public state, so a line that crosses
+    # streets updates the same invariants real play would.
+    for step in spot['line']:
+        _forced(resolver, _node(bot, spot, step), step['action'])
+
+    node = _node(bot, spot, spot['decision'])
+    node.board = card_tools.canonicalize_board(node.board)
+    resolver._resolve_node(node)
+    return battery.action_frequencies(resolver.resolving,
+                                      resolver.current_player_range)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--out', help='Write results here as JSON.')
+    p.add_argument('--compare', help='Diff against a previous JSON file.')
+    args = p.parse_args()
+
+    bot = DeepStackPlayer(load_models=True)
+    results = {}
+    for spot in battery.SPOTS:
+        t0 = time.time()
+        results[spot['name']] = _measure(bot, spot)
+        print(f"{spot['name']:<26} [{time.time() - t0:5.1f}s] "
+              + '  '.join(f'{k}={v:.3f}'
+                          for k, v in results[spot['name']].items()))
+
+    violations = []
+    for name, (key, bound) in battery.ANCHORS.items():
+        value = results.get(name, {}).get(key)
+        if value is not None and value > bound:
+            violations.append(f'  {name}.{key} = {value:.3f} > {bound:.3f}')
+
+    if args.compare:
+        with open(args.compare) as handle:
+            before = json.load(handle)
+        print('\n--- diff vs baseline ---')
+        for name, after in results.items():
+            for key, value in after.items():
+                old = before.get(name, {}).get(key)
+                if old is None:
+                    print(f'  {name}.{key}: (new) {value:.3f}')
+                elif abs(value - old) >= 0.02:
+                    print(f'  {name}.{key}: {old:.3f} -> {value:.3f} '
+                          f'({value - old:+.3f})')
+
+    if args.out:
+        with open(args.out, 'w') as handle:
+            json.dump(results, handle, indent=2, sort_keys=True)
+        print(f'\nwrote {args.out}')
+
+    if violations:
+        print('\nANCHOR VIOLATIONS:')
+        print('\n'.join(violations))
+        raise SystemExit(1)
+    print('\nall anchors satisfied')
+
+
+if __name__ == '__main__':
+    main()
+```
+
+- [ ] **Step 6: Record the pre-fix baseline**
+
+Run: `PYTHONPATH=. venv/bin/python scripts/run_battery.py --out data/turn_work/battery_baseline.json`
+Expected: six lines of frequencies. It will **exit 1 on anchor violations** — that is correct today: `sb_open.fold` was measured at 0.083 against a 0.010 bound. Record the numbers; the file is the baseline every later change is diffed against.
+
+- [ ] **Step 7: Commit**
+
+```bash
+git add deepstack/eval/battery.py scripts/run_battery.py tests/test_battery.py data/turn_work/battery_baseline.json
+git commit -m "feat(eval): add fixed strategy battery with audit-derived anchors"
+```
+
+---
+
+### Task 8: Stream raw samples during training
+
+At k=1000 the bucketized tensors for 2.1M turn samples are 46.9 GiB; at k=4000 they are 187.8 GiB and at k=8000, 375.5 GiB. Pre-materializing is what caps the bucket count today. Bucketizing per mini-batch removes the cap and makes changing k a flag.
+
+**Files:**
+- Create: `deepstack/training/raw_dataset.py`
+- Modify: `deepstack/training/train.py` (add `use_raw` parameter; branch the data source)
+- Test: `tests/test_raw_dataset.py`
+
+**Interfaces:**
+- Consumes: `data_generation.iter_raw_batches`, `BucketConversion`, `card_tools.board_to_key`.
+- Produces: `deepstack.training.raw_dataset.RawBucketDataset(prefix, bucket_count, device)` with
+  - `.__len__() -> int` (number of samples),
+  - `.batch(indices: torch.Tensor) -> (inputs, targets, mask)` shaped `(n, 2k+1)`, `(n, 2k)`, `(n, 2k)`.
+
+- [ ] **Step 1: Write the failing test**
+
+Create `tests/test_raw_dataset.py`:
+
+```python
+"""Streaming bucketization must equal the pre-materialized path exactly."""
+
+import os
+import sys
+import tempfile
+
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from deepstack import settings
+from deepstack.cards import card_tools
+from deepstack.datagen.data_generation import _bucketize_one_file
+from deepstack.training.raw_dataset import RawBucketDataset
+
+
+def _write_raw(directory, n=4):
+    board = card_tools.canonicalize_board(
+        card_tools.string_to_board('Kd8s3h2c'))
+    hc = card_tools.HAND_COUNT
+    torch.manual_seed(0)
+    payload = {
+        'board': board.unsqueeze(0).repeat(n, 1).cpu(),
+        'p1_range': torch.rand(n, hc),
+        'p2_range': torch.rand(n, hc),
+        'p1_cfv': torch.randn(n, hc) * 100.0,
+        'p2_cfv': torch.randn(n, hc) * 100.0,
+        'pot': torch.tensor([300.0, 600.0, 2000.0, 6000.0][:n]),
+    }
+    path = os.path.join(directory, 'turn_train_000.raw.pt')
+    torch.save(payload, path)
+    return os.path.join(directory, 'turn_train')
+
+
+def test_matches_pre_materialized_bucketization():
+    with tempfile.TemporaryDirectory() as directory:
+        prefix = _write_raw(directory)
+        _bucketize_one_file(prefix + '_000.raw.pt',
+                            settings.bucket_count, force=True, verbose=False)
+        want_in = torch.load(prefix + '_000.inputs.pt', weights_only=True)
+        want_tgt = torch.load(prefix + '_000.targets.pt', weights_only=True)
+        want_mask = torch.load(prefix + '_000.mask.pt', weights_only=True)
+
+        dataset = RawBucketDataset(prefix, settings.bucket_count,
+                                   torch.device('cpu'))
+        got_in, got_tgt, got_mask = dataset.batch(torch.arange(len(dataset)))
+
+        assert len(dataset) == want_in.shape[0]
+        assert torch.allclose(got_in, want_in, atol=1e-5)
+        assert torch.allclose(got_tgt, want_tgt, atol=1e-5)
+        assert torch.allclose(got_mask, want_mask, atol=1e-5)
+
+
+def test_shapes_follow_the_bucket_count():
+    with tempfile.TemporaryDirectory() as directory:
+        prefix = _write_raw(directory, n=2)
+        k = 137
+        dataset = RawBucketDataset(prefix, k, torch.device('cpu'))
+        inputs, targets, mask = dataset.batch(torch.tensor([0, 1]))
+
+        assert inputs.shape == (2, 2 * k + 1)
+        assert targets.shape == (2, 2 * k)
+        assert mask.shape == (2, 2 * k)
+```
+
+- [ ] **Step 2: Run it to confirm it fails**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_raw_dataset.py -q`
+Expected: FAIL with `ModuleNotFoundError: No module named 'deepstack.training.raw_dataset'`.
+
+- [ ] **Step 3: Write `deepstack/training/raw_dataset.py`**
+
+```python
+"""Bucketize raw samples per mini-batch instead of once onto disk.
+
+Pre-materializing the bucketized tensors costs 46.9 GiB for 2.1M turn samples
+at 1000 buckets, 187.8 GiB at 4000 and 375.5 GiB at 8000 — which is the real
+reason the bucket count has never been raised. Projecting inside the training
+loop is cheap (one scatter_add per sample, with the per-board conversion
+matrices cached) and makes the bucket count a flag.
+
+Produces byte-comparable output to data_generation._bucketize_one_file; the
+test asserts that equality, because any drift silently changes what the
+network is trained on.
+"""
+
+import glob
+
+import torch
+
+from deepstack import settings
+from deepstack.cards import card_tools
+from deepstack.buckets.bucket_conversion import BucketConversion
+
+
+class RawBucketDataset:
+    """Lazy view over ``{prefix}_*.raw.pt`` that yields trainable batches."""
+
+    def __init__(self, prefix: str, bucket_count: int, device: torch.device):
+        self.bucket_count = int(bucket_count)
+        self.device = device
+        self._files = sorted(glob.glob(prefix + '_*.raw.pt'))
+        if not self._files:
+            raise FileNotFoundError(f'No raw samples at {prefix}_*.raw.pt')
+
+        # (file index, row index) per global sample index. Only the counts are
+        # read up front — sample payloads stay on disk until asked for.
+        self._index = []
+        for file_idx, path in enumerate(self._files):
+            payload = torch.load(path, weights_only=True)
+            self._index.extend(
+                (file_idx, row) for row in range(int(payload['pot'].shape[0])))
+        self._cached_file_idx = None
+        self._cached_payload = None
+        self._convs = {}
+
+    def __len__(self) -> int:
+        return len(self._index)
+
+    def _payload(self, file_idx: int):
+        if self._cached_file_idx != file_idx:
+            self._cached_payload = torch.load(self._files[file_idx],
+                                              weights_only=True)
+            self._cached_file_idx = file_idx
+        return self._cached_payload
+
+    def _conv(self, board: torch.Tensor) -> BucketConversion:
+        key = card_tools.board_to_key(board)
+        conv = self._convs.get(key)
+        if conv is None:
+            conv = BucketConversion(bucket_count=self.bucket_count)
+            conv.set_board(board)
+            self._convs[key] = conv
+        return conv
+
+    def batch(self, indices: torch.Tensor):
+        """-> (inputs, targets, mask) for the given global sample indices."""
+        k = self.bucket_count
+        n = int(indices.numel())
+        inputs = torch.zeros(n, 2 * k + 1, dtype=settings.dtype,
+                             device=self.device)
+        targets = torch.zeros(n, 2 * k, dtype=settings.dtype,
+                              device=self.device)
+        mask = torch.zeros(n, 2 * k, dtype=settings.dtype, device=self.device)
+
+        # Sorting keeps consecutive samples inside one file, so the payload
+        # cache actually hits instead of thrashing on a shuffled epoch.
+        order = sorted(range(n), key=lambda i: self._index[int(indices[i])])
+        for out_row in order:
+            file_idx, row = self._index[int(indices[out_row])]
+            payload = self._payload(file_idx)
+
+            board = payload['board'][row].to(torch.long)
+            conv = self._conv(board)
+            pot = max(float(payload['pot'][row]), 1.0)
+
+            for player, (range_key, cfv_key) in enumerate(
+                    (('p1_range', 'p1_cfv'), ('p2_range', 'p2_cfv'))):
+                card_range = payload[range_key][row].to(
+                    settings.device, settings.dtype)
+                card_cfv = payload[cfv_key][row].to(
+                    settings.device, settings.dtype)
+                lo, hi = player * k, (player + 1) * k
+                inputs[out_row, lo:hi] = conv.card_range_to_bucket_range(
+                    card_range).to(self.device)
+                targets[out_row, lo:hi] = conv.card_value_to_bucket_value(
+                    card_cfv / pot, card_range).to(self.device)
+
+            inputs[out_row, -1] = pot / settings.stack
+            mask[out_row] = conv.get_possible_bucket_mask().repeat(
+                settings.player_count).to(self.device)
+
+        return inputs, targets, mask
+```
+
+- [ ] **Step 4: Run the tests to verify they pass**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/test_raw_dataset.py -q`
+Expected: 2 passed.
+
+- [ ] **Step 5: Wire it into `deepstack/training/train.py`**
+
+Add `use_raw: bool = False` to the `train()` signature (after `tag`). Immediately after the existing `load_data(...)` call (around line 145), branch:
+
+```python
+    if use_raw:
+        from deepstack.training.raw_dataset import RawBucketDataset
+        train_source = RawBucketDataset(
+            os.path.join(data_dir, f'{street_name}_train'), bc, device)
+        valid_source = RawBucketDataset(
+            os.path.join(data_dir, f'{street_name}_valid'), bc, device)
+        print(f'Streaming raw samples: {len(train_source)} train, '
+              f'{len(valid_source)} valid (bucketized per mini-batch)')
+    else:
+        train_source = valid_source = None
+```
+
+Then in the epoch loop replace the three slicing lines (currently lines 208-211) with:
+
+```python
+            if train_source is not None:
+                batch_in, batch_tgt, batch_mask = train_source.batch(idx)
+            else:
+                batch_in = train_inputs[idx].to(device, non_blocking=True)
+                batch_tgt = train_targets[idx].to(device, non_blocking=True)
+                batch_mask = train_masks[idx].to(device, non_blocking=True)
+```
+
+and the validation slice (lines 232-235) with:
+
+```python
+                    span = torch.arange(start, end)
+                    if valid_source is not None:
+                        batch_in, batch_tgt, batch_mask = valid_source.batch(span)
+                    else:
+                        batch_in = valid_inputs[start:end].to(device, non_blocking=True)
+                        batch_tgt = valid_targets[start:end].to(device, non_blocking=True)
+                        batch_mask = valid_masks[start:end].to(device, non_blocking=True)
+```
+
+Guard the sample counts so `perm` and the validation range use the streaming lengths:
+
+```python
+    n_train = (len(train_source) if train_source is not None
+               else train_inputs.shape[0])
+    n_valid = (len(valid_source) if valid_source is not None
+               else (valid_inputs.shape[0] if valid_data is not None else 0))
+```
+
+and use `n_train` / `n_valid` in place of `train_inputs.shape[0]` / `valid_inputs.shape[0]` in the two loop bounds and in `torch.randperm`.
+
+When `use_raw` is true, `load_data` must not be called at all — it would try to read the bucketized tensors that no longer exist. Guard it:
+
+```python
+    if use_raw:
+        train_inputs = train_targets = train_masks = None
+        valid_data = None
+    else:
+        (train_inputs, train_targets, train_masks), valid_data = load_data(
+            data_dir, street_name, torch.device('cpu'), require_valid=validate)
+```
+
+Skip the `data_fits` / `.to(device)` block entirely when `use_raw` is true.
+
+- [ ] **Step 6: Add the `--raw` flag to the turn training entry point**
+
+In `scripts/train_turn_network.py`, add:
+
+```python
+    p.add_argument('--raw', action='store_true',
+                   help='Bucketize raw samples per mini-batch instead of '
+                        'reading pre-materialized tensors. Required above '
+                        '1000 buckets — the materialized form is 188 GiB at '
+                        'k=4000.')
+```
+
+and pass `use_raw=args.raw` into `train(...)`.
+
+- [ ] **Step 7: Verify the streaming path trains**
+
+Run: `PYTHONPATH=. venv/bin/python scripts/train_turn_network.py --raw --epochs 2 --tag rawsmoke 2>&1 | tail -8`
+Expected: two epoch lines with finite train and valid losses, and `data/models/turn_rawsmoke_training_log.csv` written. If no raws are restored yet, expected instead is the `FileNotFoundError: No raw samples at ...` from `RawBucketDataset` — a clear message, not a traceback in the loop.
+
+- [ ] **Step 8: Verify the non-streaming path is unchanged**
+
+Run: `PYTHONPATH=. venv/bin/python -m pytest tests/ -q 2>&1 | tail -5`
+Expected: same failure count as Task 1.
+
+- [ ] **Step 9: Commit**
+
+```bash
+git add deepstack/training/raw_dataset.py deepstack/training/train.py scripts/train_turn_network.py tests/test_raw_dataset.py
+git commit -m "feat(training): bucketize raw samples per mini-batch to lift the k ceiling"
+```
+
+---
+
+## After this plan
+
+The gate for retraining the turn network (spec step 5): the winning scheme from Task 6 must have a lower floor MAE than `baseline`, the resulting validation loss must not be worse than 0.0383, and `scripts/run_battery.py --compare` must show no anchor regressing.
+
+Two follow-on cycles, each needing its own spec:
+
+1. **LBR.** Deferred deliberately: probing "how often does the bot fold to a bet of size s" requires querying hypothetical branches of a *stateful* continual re-solver, and how to clone the resolver for that is a design decision, not an implementation detail.
+2. **Flop and aux regeneration.** Only after the new turn network passes its gate, otherwise the flop data would be generated twice.
