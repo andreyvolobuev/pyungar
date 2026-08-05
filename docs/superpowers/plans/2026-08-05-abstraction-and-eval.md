@@ -1346,28 +1346,46 @@ def main():
                 mae += out['mae']
                 huber += out['huber']
 
-            # Sampling the consistency pairs keeps this O(20^2), not O(400^2).
-            consistency = abstraction.cross_board_consistency(
-                boards_seen[:20], k)['mean_pearson']
+            # A fixed 16-board panel, not the first N sample boards: the
+            # consistency figure has to rest on the same evidentiary base for
+            # every scheme, and 16 boards was measured to give the sparse
+            # baseline enough qualifying pairs to mean something.
+            panel = boards_seen[:16]
+            cons = abstraction.cross_board_consistency(panel, k)
+            possible = len(panel) * (len(panel) - 1) // 2
 
             n = len(samples)
             b = max(len(boards_seen), 1)
             rows.append((scheme, k, mae / n, huber / n, distinct / b,
-                         max_per / b, consistency))
+                         max_per / b, cons['mean_pearson'],
+                         cons['n_pairs'], possible))
     finally:
         _activate(original_dir, original_k)
 
     print(f'\n{"scheme":<14}{"k":>6}{"floor MAE":>11}{"floor Huber":>13}'
-          f'{"buckets/board":>15}{"max hands/bkt":>15}{"consistency":>13}')
-    for scheme, k, mae, huber, distinct, max_per, consistency in rows:
+          f'{"buckets/board":>15}{"max hands/bkt":>15}{"consistency":>13}'
+          f'{"pairs":>13}')
+    for (scheme, k, mae, huber, distinct, max_per,
+         consistency, n_pairs, possible) in rows:
+        share = f'{n_pairs}/{possible}'
+        low = ' *' if possible and n_pairs < 0.5 * possible else ''
         print(f'{scheme:<14}{k:>6}{mae:>11.4f}{huber:>13.5f}'
-              f'{distinct:>15.0f}{max_per:>15.0f}{consistency:>13.3f}')
+              f'{distinct:>15.0f}{max_per:>15.0f}{consistency:>13.3f}'
+              f'{share:>13}{low}')
     print('\nfloor is in units of the pot, measured in CARD space; it is not '
           'comparable to the network validation loss (bucket space).')
     print('consistency is the mean cross-board Pearson of bucket -> mean hand '
           'strength. Full-coverage schemes score a near-zero floor by '
           'construction, so judge them on this column too — the value net '
           'has no board input and can only use a board-independent index.')
+    print('pairs is how many board pairs shared enough buckets to be '
+          'compared at all, out of the possible pairs. A row marked * cleared '
+          'fewer than half, so its consistency rests on a much weaker base '
+          'than a row that cleared all of them — measured on the current '
+          'scheme, boards populate 46-98 of 1000 buckets and a typical pair '
+          'shares only ~11. Read consistency and pairs together or not at '
+          'all; a high correlation over 8 shared buckets is not the same '
+          'claim as the same correlation over 1000.')
 
 
 if __name__ == '__main__':
@@ -1390,7 +1408,11 @@ Expected: a one-row table. The `buckets/board` column should land near 82 and `f
 Run: `PYTHONPATH=. venv/bin/python bench/abstraction_floor.py --street turn --samples 400 --schemes baseline,canonical,k2000,k4000,k8000`
 Expected: one row per scheme. Record the whole table in the commit message.
 
-Do NOT pick the winner by `floor MAE` alone. `rank1000` and `balanced1000` score a near-zero floor by construction — that is what full coverage buys, and it proves nothing on its own. A scheme is a candidate only if it is good on BOTH `floor MAE` and `consistency`; the value network has no board input, so a bucket index whose meaning drifts between boards is unusable however fine-grained it is. Higher k additionally thins the training data per bucket, which this bench cannot see — Task 9's actual validation loss is the final arbiter.
+Do NOT pick the winner by `floor MAE` alone. `rank1000` and `balanced1000` score a near-zero floor by construction — that is what full coverage buys, and it proves nothing on its own. A scheme is a candidate only if it is good on BOTH `floor MAE` and `consistency`; the value network has no board input, so a bucket index whose meaning drifts between boards is unusable however fine-grained it is.
+
+Read `consistency` together with `pairs`, never alone. Measured on the current scheme: a board populates 46-98 of 1000 buckets, and across 66 real board pairs the shared-bucket count averages 11 (min 1, max 53) — so its correlation is computed over a handful of dimensions from a minority of pairs, while a full-coverage scheme's is computed over all 1000 from every pair. Those are not the same claim, and a row marked `*` is flagged precisely because its evidentiary base is weaker. A sparse scheme showing a high correlation on the few pairs that qualify has not been shown to be board-consistent overall.
+
+Higher k additionally thins the training data per bucket, which this bench cannot see — Task 9's actual validation loss is the final arbiter.
 
 - [ ] **Step 5: Commit**
 
