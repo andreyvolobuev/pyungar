@@ -20,14 +20,30 @@ from deepstack.solver.bet_sizing import BetSizing
 
 
 def test_short_all_in_does_not_reopen_betting():
+    """A short all-in derived from replay_hand produces a node with no legal raises.
+
+    P1 raises to 15000 (full raise of 14900). P2 goes all-in to 20000 (increment of 5000,
+    which is less than 14900): a short all-in. P1 has already acted, so betting is not
+    reopened. The node built from this state should offer P1 only call/fold, no raise.
+    """
+    from deepstack.services.bot.hand_replay import replay_hand
+
+    def a(actor, action, amount):
+        return {'actor': actor, 'action': action, 'amount': amount}
+
+    state = replay_hand([], [
+        a(Players.P1, 'raise', 15000),
+        a(Players.P2, 'raise', 20000),
+    ])
+
     node = DeepStackPlayer._build_node(
-        board=[],
-        bets=[1000, 1200],
-        street=settings.PREFLOP,
-        current_player=Players.P1,
-        num_actions_this_round=2,
-        last_full_raise_size=900.0,
-        acted_since_last_full_raise=[True, False],
+        board=state.board,
+        bets=list(state.bets),
+        street=state.street,
+        current_player=state.current_player,
+        num_actions_this_round=state.num_actions_this_round,
+        last_full_raise_size=state.last_full_raise_size,
+        acted_since_last_full_raise=list(state.acted_since_last_full_raise),
     )
 
     assert BetSizing().get_possible_bets(node).numel() == 0
@@ -47,18 +63,26 @@ def test_defaults_match_previous_behaviour():
 
 
 def test_matches_bot_service_node():
-    """The two front ends must build the same root for the same state."""
+    """The two front ends must build the same node for a short all-in state.
+
+    P1 raises to 15000 (full raise of 14900). P2 goes all-in to 20000 (short all-in).
+    Both DeepStackPlayer._build_node and the bot service's state_to_node must produce
+    identical nodes for this state, including correct raise-legality fields.
+    """
     from deepstack.services.bot.engines import state_to_node
     from deepstack.services.bot.hand_replay import replay_hand
 
+    def a(actor, action, amount):
+        return {'actor': actor, 'action': action, 'amount': amount}
+
     state = replay_hand([], [
-        {'actor': Players.P1, 'action': 'raise', 'amount': 1000},
-        {'actor': Players.P2, 'action': 'raise', 'amount': 1900},
+        a(Players.P1, 'raise', 15000),
+        a(Players.P2, 'raise', 20000),
     ])
     service_node = state_to_node(state)
 
     player_node = DeepStackPlayer._build_node(
-        board=[],
+        board=state.board,
         bets=list(state.bets),
         street=state.street,
         current_player=state.current_player,
