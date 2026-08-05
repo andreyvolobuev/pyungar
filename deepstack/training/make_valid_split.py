@@ -21,6 +21,13 @@ Run AFTER bucketize_samples.py, BEFORE train_turn_network.py:
 
 Idempotent: refuses to run if valid files already exist (delete them to
 re-extract from the frozen list).
+
+NOTE: this renaming is the ONLY thing that creates a {street}_valid_* file,
+and it happens after bucketization — the RAW samples stay named
+{street}_train_*. Anything that needs the held-out RAW samples must redo the
+basename match; data_generation.resolve_raw_split is that shared helper (its
+--list-dir default lives in settings.valid_basenames_directory; the literal
+below is kept in sync by hand so this script stays runnable standalone).
 """
 import argparse
 import glob
