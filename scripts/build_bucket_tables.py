@@ -46,14 +46,24 @@ _STREETS = {'flop': settings.FLOP, 'turn': settings.TURN}
 
 
 def _worker(args):
-    idx, key = args
+    idx, key, scheme = args
     import torch as _t
     board = _t.tensor(key, dtype=_t.long)
-    # Compute through the direct (CDF) path, NOT compute_buckets: the table
-    # may already exist (rebuild) and must not be consulted here.
-    buckets = _t.full((1326,), -1, dtype=_t.long)
-    buckets = bucketer._compute_buckets_global_direct(
-        board, buckets, bucketer.card_tools.board_to_street(board))
+    street = bucketer.card_tools.board_to_street(board)
+    # Compute through the DIRECT path for the scheme, never compute_buckets:
+    # a table for this scheme may already exist (rebuild) and must not be
+    # consulted while producing its own replacement.
+    if scheme == 'global':
+        buckets = _t.full((1326,), -1, dtype=_t.long)
+        buckets = bucketer._compute_buckets_global_direct(board, buckets, street)
+    else:
+        from deepstack.buckets import coverage_modes
+        if scheme == 'rank':
+            buckets = coverage_modes.rank_buckets(board, bucketer.BUCKET_COUNT)
+        else:
+            buckets = coverage_modes.balanced_buckets(
+                board, bucketer.BUCKET_COUNT, bucketer.load_centroids(street))
+        buckets = buckets.to(_t.long).cpu()
     return idx, buckets.to(_t.int16)
 
 
@@ -63,23 +73,28 @@ def main():
     p.add_argument('--street', choices=sorted(_STREETS), required=True)
     p.add_argument('--workers', type=int, default=max(1, min(6, (os.cpu_count() or 2) - 2)))
     p.add_argument('--force', action='store_true')
+    p.add_argument('--scheme', default='global', choices=('global', 'rank', 'balanced'),
+                   help='Assignment scheme the table encodes. Tables are '
+                        'per-scheme: rows built under one scheme are '
+                        'meaningless under another.')
     args = p.parse_args()
 
     street = _STREETS[args.street]
-    out_path = bucketer.bucket_table_path(street)
+    out_path = bucketer.bucket_table_path(street, args.scheme)
     if os.path.exists(out_path) and not args.force:
         print(f'{out_path} already exists. Use --force to rebuild.')
         return
 
-    bucketer.load_centroids(street)  # fail fast if centroids missing
+    if args.scheme in ('global', 'balanced'):
+        bucketer.load_centroids(street)  # fail fast if centroids missing
     boards = bucketer.enumerate_canonical_boards(street)
     keys = [tuple(int(c) for c in b.tolist()) for b in boards]
-    print(f'{args.street}: {len(keys)} canonical boards, '
+    print(f'{args.street} [{args.scheme}]: {len(keys)} canonical boards, '
           f'{args.workers} workers', flush=True)
 
     buckets = torch.full((len(keys), 1326), -1, dtype=torch.int16)
     t0 = time.time()
-    tasks = list(enumerate(keys))
+    tasks = [(i, k, args.scheme) for i, k in enumerate(keys)]
     method = 'fork' if sys.platform == 'linux' else 'spawn'
     ctx = mp.get_context(method)
     done = 0
@@ -99,6 +114,7 @@ def main():
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     tmp = out_path + f'.tmp.{os.getpid()}'
     torch.save({'street': street,
+                'scheme': args.scheme,
                 'keys': torch.tensor(keys, dtype=torch.long),
                 'buckets': buckets}, tmp)
     os.replace(tmp, out_path)

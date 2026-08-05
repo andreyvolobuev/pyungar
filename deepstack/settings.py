@@ -223,6 +223,12 @@ lookahead_bucket_cache_max_size = 512
 lookahead_bucket_te_cache_max_size = 256
 next_round_value_cache_max_size = 128
 bucket_conversion_cache_max_size = 256
+# Board -> bucket-assignment cache. 256 is right for play, where a hand visits
+# a handful of boards. Training streams every board in the corpus once per
+# epoch (16,432 for turn), so at 256 the cache thrashes and every board costs
+# a full recompute — measured 105 ms cold vs 0 ms warm. Holding all of them
+# costs about 174 MB, so raise it via DEEPSTACK_BUCKET_CACHE for training runs.
+bucket_cache_max_size = int(os.environ.get('DEEPSTACK_BUCKET_CACHE', 256))
 
 # Aliases kept for compatibility with earlier patch names
 bucket_board_cache_max_size = lookahead_bucket_cache_max_size

@@ -58,10 +58,17 @@ def centroids_path(street: int) -> str:
     return os.path.join(settings.bucket_directory, f'{name}_centroids.npz')
 
 
-def bucket_table_path(street: int) -> str:
-    """Path of the precomputed per-canonical-board bucket table."""
+def bucket_table_path(street: int, scheme: str = 'global') -> str:
+    """Path of the precomputed per-canonical-board bucket table.
+
+    One table per scheme: a table stores ASSIGNMENTS, so the global table's
+    rows are meaningless under a coverage scheme and vice versa. The global
+    name is left unsuffixed so existing artifacts keep working.
+    """
     name = _STREET_NAMES.get(street, f'street_{street}')
-    return os.path.join(settings.bucket_directory, f'{name}_bucket_table.pt')
+    suffix = '' if scheme == 'global' else f'_{scheme}'
+    return os.path.join(settings.bucket_directory,
+                        f'{name}_bucket_table{suffix}.pt')
 
 
 # street -> {'map': {key: row}, 'buckets': int16 (M, 1326)} | False (absent)
@@ -75,14 +82,14 @@ def reset_bucket_table_cache() -> None:
 _BUCKET_TABLES_LOCK = threading.Lock()
 
 
-def _load_bucket_table(street: int):
+def _load_bucket_table(street: int, scheme: str = 'global'):
     with _BUCKET_TABLES_LOCK:
-        cached = _BUCKET_TABLES.get(street)
+        cached = _BUCKET_TABLES.get((street, scheme))
         if cached is not None:
             return cached if cached is not False else None
-        path = bucket_table_path(street)
+        path = bucket_table_path(street, scheme)
         if not os.path.exists(path):
-            _BUCKET_TABLES[street] = False
+            _BUCKET_TABLES[(street, scheme)] = False
             return None
         d = torch.load(path, weights_only=True)
         table = {
@@ -90,12 +97,12 @@ def _load_bucket_table(street: int):
                     for i, k in enumerate(d['keys'])},
             'buckets': d['buckets'],
         }
-        _BUCKET_TABLES[street] = table
+        _BUCKET_TABLES[(street, scheme)] = table
         return table
 
 
 def _table_lookup(board: torch.Tensor, street: int,
-                  buckets: torch.Tensor):
+                  buckets: torch.Tensor, scheme: str = 'global'):
     """Answer compute_buckets from the persisted canonical table, if present.
 
     Bucket assignment is suit-covariant — bucket(h | B) equals
@@ -106,9 +113,20 @@ def _table_lookup(board: torch.Tensor, street: int,
     permutation. Returns None when no table row is available (fall back to
     the direct CDF computation).
     """
-    table = _load_bucket_table(street)
+    table = _load_bucket_table(street, scheme)
     if table is None:
         return None
+    if scheme != 'global':
+        # Suit-covariance does NOT hold for the coverage schemes: rank_buckets
+        # breaks ties in hand strength by HAND INDEX, which a suit relabeling
+        # changes, so sigma-mapping a stored row yields a different assignment
+        # (measured: only 1 board in 8 matched). Exact key match only — the
+        # corpus boards are exactly the canonical set, so every query hits.
+        row_idx = table['map'].get(card_tools.board_to_key(board))
+        if row_idx is None:
+            return None
+        buckets[:] = table['buckets'][row_idx].to(torch.long)
+        return buckets
     key, perm_idx = card_tools.suit_canonical_perm(board)
     row_idx = table['map'].get(key)
     if row_idx is None:
@@ -163,7 +181,10 @@ def _cache_put(board_key, value):
     with _CACHE_LOCK:
         _BUCKET_CACHE[board_key] = value
         _BUCKET_CACHE.move_to_end(board_key)
-        while len(_BUCKET_CACHE) > _BUCKET_CACHE_MAX:
+        # Read the bound from settings on every put so a training run can
+        # raise it (DEEPSTACK_BUCKET_CACHE) without touching play defaults.
+        while len(_BUCKET_CACHE) > max(1, getattr(settings, 'bucket_cache_max_size',
+                                                  _BUCKET_CACHE_MAX)):
             _BUCKET_CACHE.popitem(last=False)
 
 
@@ -214,6 +235,15 @@ def _compute_buckets_coverage(board: torch.Tensor, street: int,
                               scheme: str) -> torch.Tensor:
     """Full-coverage assignment modes (see buckets/coverage_modes.py)."""
     from deepstack.buckets import coverage_modes
+
+    # A precomputed table for THIS scheme, when present, is exact and turns a
+    # ~105 ms per-board computation into a lookup. Training streams every
+    # board in the corpus once per epoch, so this is the difference between
+    # hours and minutes.
+    buckets = torch.full((card_tools.HAND_COUNT,), -1, dtype=torch.long)
+    looked_up = _table_lookup(board, street, buckets, scheme)
+    if looked_up is not None:
+        return looked_up.to(torch.long).cpu()
 
     if scheme == 'rank':
         out = coverage_modes.rank_buckets(board, BUCKET_COUNT)
