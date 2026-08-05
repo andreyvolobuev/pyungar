@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Read-only inventory of the raw CFR samples.
+
+Answers the questions the improvement plan depends on: how many samples
+actually exist, how many distinct boards they cover, whether the pot
+intervals are covered evenly, whether any board appears in BOTH the train and
+valid split (which would make every reported validation loss optimistic), and
+what the current bucket centroids were fit with.
+
+    PYTHONPATH=. venv/bin/python scripts/inventory_raw.py --street turn
+"""
+
+import argparse
+import os
+import sys
+from collections import Counter
+
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from deepstack import settings
+from deepstack.buckets import bucketer
+from deepstack.datagen.data_generation import iter_raw_batches
+
+_STREETS = {'flop': settings.FLOP, 'turn': settings.TURN}
+_POT_EDGES = [100, 200, 400, 2000, 6000, 19951]
+
+
+def _scan(prefix):
+    """-> (n_samples, board_keys set, pot Counter over _POT_EDGES bins)."""
+    n = 0
+    boards = set()
+    pots = Counter()
+    for _path, d in iter_raw_batches(prefix):
+        n += int(d['pot'].shape[0])
+        for row in d['board']:
+            boards.add(tuple(int(c) for c in row.tolist()))
+        for p in d['pot'].tolist():
+            idx = int(np.searchsorted(_POT_EDGES, p, side='right')) - 1
+            pots[max(0, min(idx, len(_POT_EDGES) - 2))] += 1
+    return n, boards, pots
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('--street', choices=sorted(_STREETS), required=True)
+    p.add_argument('--data-dir', default=settings.train_data_directory)
+    args = p.parse_args()
+
+    street = _STREETS[args.street]
+    print(f'=== raw inventory: {args.street} ===')
+
+    splits = {}
+    for split in ('train', 'valid'):
+        prefix = os.path.join(args.data_dir, f'{args.street}_{split}')
+        n, boards, pots = _scan(prefix)
+        splits[split] = (n, boards)
+        print(f'\n[{split}] {n} samples over {len(boards)} distinct boards')
+        if n:
+            for i in range(len(_POT_EDGES) - 1):
+                lo, hi = _POT_EDGES[i], _POT_EDGES[i + 1]
+                print(f'    pot [{lo:5d}, {hi:5d}): {pots[i]:8d} '
+                      f'({100.0 * pots[i] / n:5.1f} %)')
+
+    overlap = splits['train'][1] & splits['valid'][1]
+    total = splits['train'][0] + splits['valid'][0]
+    print(f'\ntotal samples: {total}')
+    if overlap:
+        print(f'*** LEAKAGE: {len(overlap)} boards appear in BOTH splits; '
+              f'every reported validation loss is optimistic ***')
+    else:
+        print('board split is clean: no board appears in both splits')
+
+    path = bucketer.centroids_path(street)
+    if os.path.exists(path):
+        d = np.load(path)
+        print(f'\ncentroids {path}')
+        print(f'    shape={d["centroids"].shape} k={int(d["k"][0])} '
+              f'n_bins={int(d["n_bins"][0])} seed={int(d["seed"][0])}')
+        print('    NOTE: the fit board set is not recorded in the file. If '
+              'these were fit with the default --n-boards 200 random boards '
+              'rather than --all-canonical, refitting is a cheap first '
+              'candidate scheme.')
+    else:
+        print(f'\nno centroids at {path}')
+
+
+if __name__ == '__main__':
+    main()
