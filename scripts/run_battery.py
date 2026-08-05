@@ -16,11 +16,8 @@ import os
 import sys
 import time
 
-import torch
-
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from deepstack import settings
 from deepstack.cards import card_tools
 from deepstack.eval import battery
 from deepstack.play.player import DeepStackPlayer
@@ -45,12 +42,20 @@ def _forced(resolver, node, action):
 def _node(bot, spot, step):
     board = [card_tools.string_to_card(step['board'][i:i + 2])
              for i in range(0, len(step['board']), 2)]
+    # Raise legality is derived from the step's own declared state. Leaving it
+    # at Node()'s defaults moves the measured frequencies by only 1.8e-5
+    # today, but the battery's whole value is comparability across runs, and
+    # it would drift the moment a short-all-in spot or smaller bet sizings
+    # land — silently, since every number would still look plausible.
+    last_full_raise, acted = battery.raise_state(step)
     return bot._build_node(
         board=board,
         bets=step['bets'],
         street=step['street'],
         current_player=spot['position'],
-        num_actions_this_round=step['num_actions'])
+        num_actions_this_round=step['num_actions'],
+        last_full_raise_size=last_full_raise,
+        acted_since_last_full_raise=acted)
 
 
 def _measure(bot, spot):
