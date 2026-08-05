@@ -41,6 +41,11 @@ def main():
                         help='Suffix for ALL output files (models + CSV log) so '
                              'parallel runs do not clobber each other, e.g. '
                              '--tag warmstart vs --tag scratch for the A/B test.')
+    parser.add_argument('--raw', action='store_true',
+                        help='Bucketize raw samples per mini-batch instead of '
+                             'reading pre-materialized tensors. Required above '
+                             '1000 buckets — the materialized form is 188 GiB at '
+                             'k=4000.')
     args = parser.parse_args()
 
     train(
@@ -52,6 +57,7 @@ def main():
         validate=not args.no_valid,
         init_from=args.init_from,
         tag=args.tag,
+        use_raw=args.raw,
     )
 
 

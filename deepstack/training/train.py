@@ -107,7 +107,8 @@ def train(street: int, data_dir: str = settings.train_data_directory,
           bucket_count: int = None,
           validate: bool = True,
           init_from: str = None,
-          tag: str = None):
+          tag: str = None,
+          use_raw: bool = False):
     """Train a value network for the given street.
 
     Args:
@@ -126,6 +127,10 @@ def train(street: int, data_dir: str = settings.train_data_directory,
             parallel runs (e.g. A/B: warm-start vs random init) don't clobber
             each other. With tag='ab', outputs become turn_ab_best.pt,
             turn_ab_value_net.pt, turn_ab_epoch_N.pt, turn_ab_training_log.csv.
+        use_raw: bucketize {street}_train/valid_*.raw.pt per mini-batch via
+            RawBucketDataset instead of loading pre-materialized
+            .inputs/.targets/.mask tensors. Required above 1000 buckets — the
+            materialized form is 187.8 GiB at k=4000.
     """
     street_names = {
         settings.PREFLOP: 'preflop', settings.FLOP: 'flop',
@@ -142,30 +147,60 @@ def train(street: int, data_dir: str = settings.train_data_directory,
     # Load to CPU first and place on the training device only if it fits —
     # 2M+ turn samples are ~50 GiB of tensors, beyond any GPU's VRAM. When
     # they don't fit, tensors stay in RAM and each mini-batch is moved to the
-    # device per step.
-    (train_inputs, train_targets, train_masks), valid_data = load_data(
-        data_dir, street_name, torch.device('cpu'), require_valid=validate)
-    tensors = [train_inputs, train_targets, train_masks]
-    if valid_data is not None:
-        tensors += list(valid_data)
-    data_bytes = sum(t.nbytes for t in tensors)
-    if device.type == 'cuda':
-        free_bytes, _ = torch.cuda.mem_get_info()
-        data_fits = data_bytes < 0.7 * free_bytes
-    elif device.type == 'cpu':
-        data_fits = True
-    else:  # mps: unified memory, no free-memory query — stay conservative
-        data_fits = data_bytes < 8 * (1 << 30)
-    if data_fits:
-        train_inputs, train_targets, train_masks = (
-            t.to(device) for t in (train_inputs, train_targets, train_masks))
-        if valid_data is not None:
-            valid_data = tuple(t.to(device) for t in valid_data)
+    # device per step. Streaming (use_raw) skips all of this: RawBucketDataset
+    # never materializes the full dataset, so there is nothing to fit-check
+    # or move — load_data must not even be called, since the bucketized
+    # tensors it reads no longer exist on disk in streaming-only setups.
+    if use_raw:
+        train_inputs = train_targets = train_masks = None
+        valid_data = None
     else:
-        print(f'Data ({data_bytes / 2**30:.1f} GiB) stays in RAM; '
-              f'mini-batches are moved to {device} per step.')
-    if valid_data is not None:
-        valid_inputs, valid_targets, valid_masks = valid_data
+        (train_inputs, train_targets, train_masks), valid_data = load_data(
+            data_dir, street_name, torch.device('cpu'), require_valid=validate)
+
+    if use_raw:
+        from deepstack.training.raw_dataset import RawBucketDataset
+        train_source = RawBucketDataset(
+            os.path.join(data_dir, f'{street_name}_train'), bc, device)
+        valid_source = RawBucketDataset(
+            os.path.join(data_dir, f'{street_name}_valid'), bc, device)
+        print(f'Streaming raw samples: {len(train_source)} train, '
+              f'{len(valid_source)} valid (bucketized per mini-batch)')
+    else:
+        train_source = valid_source = None
+
+    if not use_raw:
+        tensors = [train_inputs, train_targets, train_masks]
+        if valid_data is not None:
+            tensors += list(valid_data)
+        data_bytes = sum(t.nbytes for t in tensors)
+        if device.type == 'cuda':
+            free_bytes, _ = torch.cuda.mem_get_info()
+            data_fits = data_bytes < 0.7 * free_bytes
+        elif device.type == 'cpu':
+            data_fits = True
+        else:  # mps: unified memory, no free-memory query — stay conservative
+            data_fits = data_bytes < 8 * (1 << 30)
+        if data_fits:
+            train_inputs, train_targets, train_masks = (
+                t.to(device) for t in (train_inputs, train_targets, train_masks))
+            if valid_data is not None:
+                valid_data = tuple(t.to(device) for t in valid_data)
+        else:
+            print(f'Data ({data_bytes / 2**30:.1f} GiB) stays in RAM; '
+                  f'mini-batches are moved to {device} per step.')
+        if valid_data is not None:
+            valid_inputs, valid_targets, valid_masks = valid_data
+
+    # Streaming lengths take over from `.shape[0]` once the pre-materialized
+    # tensors no longer exist. `has_valid` mirrors `valid_data is not None`
+    # for the non-streaming path (unchanged behaviour) but also recognizes a
+    # streaming valid split, which never populates valid_data.
+    n_train = (len(train_source) if train_source is not None
+              else train_inputs.shape[0])
+    n_valid = (len(valid_source) if valid_source is not None
+              else (valid_inputs.shape[0] if valid_data is not None else 0))
+    has_valid = valid_data is not None or valid_source is not None
 
     network = net_builder.build_net(bucket_count=bc).to(device)
     if init_from:
@@ -194,21 +229,25 @@ def train(street: int, data_dir: str = settings.train_data_directory,
     for epoch in range(1, epoch_count + 1):
         t0 = time.time()
 
-        perm = torch.randperm(train_inputs.shape[0], device=train_inputs.device)
+        perm_device = train_inputs.device if train_inputs is not None else torch.device('cpu')
+        perm = torch.randperm(n_train, device=perm_device)
 
         # --- Training ---
         network.train()
         train_loss_sum = 0.0
         train_batches = 0
 
-        for start in range(0, train_inputs.shape[0], batch_size):
-            end = min(start + batch_size, train_inputs.shape[0])
+        for start in range(0, n_train, batch_size):
+            end = min(start + batch_size, n_train)
             if end - start < 2:
                 continue
             idx = perm[start:end]
-            batch_in = train_inputs[idx].to(device, non_blocking=True)
-            batch_tgt = train_targets[idx].to(device, non_blocking=True)
-            batch_mask = train_masks[idx].to(device, non_blocking=True)
+            if train_source is not None:
+                batch_in, batch_tgt, batch_mask = train_source.batch(idx)
+            else:
+                batch_in = train_inputs[idx].to(device, non_blocking=True)
+                batch_tgt = train_targets[idx].to(device, non_blocking=True)
+                batch_mask = train_masks[idx].to(device, non_blocking=True)
 
             optimizer.zero_grad()
             output = network(batch_in)
@@ -223,17 +262,21 @@ def train(street: int, data_dir: str = settings.train_data_directory,
 
         # --- Validation (skipped entirely when validate=False) ---
         valid_loss = None
-        if valid_data is not None:
+        if has_valid:
             network.eval()
             valid_loss_sum = 0.0
             valid_batches = 0
 
             with torch.no_grad():
-                for start in range(0, valid_inputs.shape[0], batch_size):
-                    end = min(start + batch_size, valid_inputs.shape[0])
-                    batch_in = valid_inputs[start:end].to(device, non_blocking=True)
-                    batch_tgt = valid_targets[start:end].to(device, non_blocking=True)
-                    batch_mask = valid_masks[start:end].to(device, non_blocking=True)
+                for start in range(0, n_valid, batch_size):
+                    end = min(start + batch_size, n_valid)
+                    span = torch.arange(start, end)
+                    if valid_source is not None:
+                        batch_in, batch_tgt, batch_mask = valid_source.batch(span)
+                    else:
+                        batch_in = valid_inputs[start:end].to(device, non_blocking=True)
+                        batch_tgt = valid_targets[start:end].to(device, non_blocking=True)
+                        batch_mask = valid_masks[start:end].to(device, non_blocking=True)
 
                     output = network(batch_in)
                     loss = criterion(output, batch_tgt, batch_mask)
