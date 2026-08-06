@@ -21,14 +21,16 @@ from deepstack.nets import net_builder
 from deepstack.nets.net_builder import MaskedHuberLoss
 
 
-def _load_split(prefix: str, street_name: str, split: str, device: torch.device):
+def _load_split(prefix: str, street_name: str, split: str, device: torch.device,
+                ones_mask: bool = False,
+          grad_clip: float = 0.0):
     """Load one split (train/valid) from batch files or legacy single-file.
 
     Returns (inputs, targets, masks) on device, or None if no data exists.
     """
     from deepstack.datagen.data_generation import load_all_batches
 
-    data = load_all_batches(prefix, device)
+    data = load_all_batches(prefix, device, ones_mask=ones_mask)
     if data is None:
         # Backward compat: try single-file format (no batch number)
         path = prefix + '.inputs.pt'
@@ -43,7 +45,7 @@ def _load_split(prefix: str, street_name: str, split: str, device: torch.device)
 
 
 def load_data(data_dir: str, street_name: str, device: torch.device,
-              require_valid: bool = True):
+              require_valid: bool = True, ones_mask: bool = False):
     """Load training and (optionally) validation data from disk.
 
     Supports multiple batch files: finds all {street}_train_*.inputs.pt
@@ -65,12 +67,12 @@ def load_data(data_dir: str, street_name: str, device: torch.device,
     train_prefix = os.path.join(data_dir, f'{street_name}_train')
     valid_prefix = os.path.join(data_dir, f'{street_name}_valid')
 
-    train_data = _load_split(train_prefix, street_name, 'train', device)
+    train_data = _load_split(train_prefix, street_name, 'train', device, ones_mask)
     if train_data is None:
         raise FileNotFoundError(
             f'No training data found at {train_prefix}_*.inputs.pt')
 
-    valid_data = _load_split(valid_prefix, street_name, 'valid', device)
+    valid_data = _load_split(valid_prefix, street_name, 'valid', device, ones_mask)
 
     if not require_valid:
         # Bootstrap: use everything for training. Fold any valid files into
@@ -136,7 +138,9 @@ def train(street: int, data_dir: str = settings.train_data_directory,
           validate: bool = True,
           init_from: str = None,
           tag: str = None,
-          use_raw: bool = False):
+          use_raw: bool = False,
+          ones_mask: bool = False,
+          grad_clip: float = 0.0):
     """Train a value network for the given street.
 
     Args:
@@ -184,7 +188,8 @@ def train(street: int, data_dir: str = settings.train_data_directory,
         valid_data = None
     else:
         (train_inputs, train_targets, train_masks), valid_data = load_data(
-            data_dir, street_name, torch.device('cpu'), require_valid=validate)
+            data_dir, street_name, torch.device('cpu'), require_valid=validate,
+            ones_mask=ones_mask)
 
     if use_raw:
         from deepstack.datagen.data_generation import resolve_raw_split
@@ -231,7 +236,12 @@ def train(street: int, data_dir: str = settings.train_data_directory,
         tensors = [train_inputs, train_targets, train_masks]
         if valid_data is not None:
             tensors += list(valid_data)
-        data_bytes = sum(t.nbytes for t in tensors)
+        # An all-ones mask is an expanded VIEW: it owns one row, not `total`
+        # rows, so counting its nominal nbytes would triple the budget and
+        # wrongly push a dataset that fits into the streaming branch.
+        data_bytes = sum(t.nbytes for t in tensors
+                         if not (ones_mask and t.dim() == 2
+                                 and t.stride(0) == 0))
         if device.type == 'cuda':
             free_bytes, _ = torch.cuda.mem_get_info()
             data_fits = data_bytes < 0.7 * free_bytes
@@ -310,6 +320,14 @@ def train(street: int, data_dir: str = settings.train_data_directory,
             output = network(batch_in)
             loss = criterion(output, batch_tgt, batch_mask)
             loss.backward()
+            if grad_clip > 0:
+                # rank1000 targets are raw per-hand CFVs, not averages over
+                # ~14 hands, so the tail is heavy: |target| reaches 150 while
+                # the bulk is O(1). One such sample per batch is enough to
+                # blow the step up — measured train losses of 6163 and 1694
+                # with valid stuck at 0.53. Clipping bounds the step without
+                # touching the loss the network is scored on.
+                torch.nn.utils.clip_grad_norm_(network.parameters(), grad_clip)
             optimizer.step()
 
             train_loss_sum += loss.item()

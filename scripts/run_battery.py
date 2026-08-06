@@ -18,6 +18,16 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# ===== TEMPORARY EXPERIMENT (revert me) =====================================
+# The battery is a diff instrument with a 0.02 reporting threshold, so it must
+# be bit-reproducible. On MPS it is not: scatter_add_ (the hand->bucket range
+# aggregation in lookahead/next_round_value/auxiliary_value) accumulates with
+# atomics, so its reduction order varies per launch. Measured: ~5e-7 per call
+# in, 2.2e-2 out on bb_flop_first_to_act. CPU has no such op. settings.device
+# is chosen at import time, so this has to precede the deepstack imports.
+os.environ.setdefault('DEEPSTACK_DEVICE', 'cpu')
+# ===== END TEMPORARY EXPERIMENT ============================================
+
 from deepstack.cards import card_tools
 from deepstack.eval import battery
 from deepstack.play.player import DeepStackPlayer

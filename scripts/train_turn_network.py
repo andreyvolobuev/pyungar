@@ -41,6 +41,18 @@ def main():
                         help='Suffix for ALL output files (models + CSV log) so '
                              'parallel runs do not clobber each other, e.g. '
                              '--tag warmstart vs --tag scratch for the A/B test.')
+    parser.add_argument('--ones-mask', action='store_true',
+                        help='Skip loading the mask files and use an all-ones '
+                             'view. Valid only under a full-coverage bucket '
+                             'scheme, where every board populates every bucket '
+                             'so the stored mask is constant 1 — it saves a '
+                             'third of RAM (15.6 of 46.9 GiB on the turn '
+                             'corpus). Verify before using.')
+    parser.add_argument('--grad-clip', type=float, default=0.0,
+                        help='Clip gradient norm to this value (0 = off, the '
+                             'default, so existing recipes are unchanged). '
+                             'Needed under full-coverage bucket schemes, whose '
+                             'un-averaged targets have a heavy tail.')
     parser.add_argument('--raw', action='store_true',
                         help='Bucketize raw samples per mini-batch instead of '
                              'reading pre-materialized tensors. Required above '
@@ -58,6 +70,8 @@ def main():
         init_from=args.init_from,
         tag=args.tag,
         use_raw=args.raw,
+        ones_mask=args.ones_mask,
+        grad_clip=args.grad_clip,
     )
 
 

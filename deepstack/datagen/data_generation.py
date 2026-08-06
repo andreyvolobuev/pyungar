@@ -388,7 +388,8 @@ def bucketize_raw_prefix(save_prefix: str, bucket_count: int = None,
     return sum(results)
 
 
-def load_all_batches(save_prefix: str, device: torch.device = None):
+def load_all_batches(save_prefix: str, device: torch.device = None,
+                     ones_mask: bool = False):
     """Load and concatenate all batch files for a prefix.
 
     Returns (inputs, targets, masks) tensors, or None if no files found.
@@ -397,6 +398,13 @@ def load_all_batches(save_prefix: str, device: torch.device = None):
     preallocated tensors, so peak RAM is the final dataset plus one batch
     file. A naive torch.cat holds pieces + result simultaneously — for a
     multi-million-sample flop set that transient alone is tens of GB.
+
+    ones_mask: skip reading the mask files and return an EXPANDED all-ones
+    view instead. Under a full-coverage bucket scheme every board populates
+    every bucket, so the stored mask is constant 1 and holding it costs a
+    third of the dataset for no information — 15.6 GiB of a 46.9 GiB turn
+    corpus. The expanded view allocates nothing; indexing it per mini-batch
+    materialises only that batch. Verify the assumption before enabling it.
     """
     pattern = save_prefix + '_*.inputs.pt'
     batch_files = sorted(glob.glob(pattern))
@@ -418,20 +426,26 @@ def load_all_batches(save_prefix: str, device: torch.device = None):
     probe_m = torch.load(bases[0] + '.mask.pt', weights_only=True)
     inputs = torch.empty(total, in_cols, dtype=in_dtype)
     targets = torch.empty(total, probe_t.shape[1], dtype=probe_t.dtype)
-    masks = torch.empty(total, probe_m.shape[1], dtype=probe_m.dtype)
+    if ones_mask:
+        masks = torch.ones(1, probe_m.shape[1],
+                           dtype=probe_m.dtype).expand(total, -1)
+    else:
+        masks = torch.empty(total, probe_m.shape[1], dtype=probe_m.dtype)
     del probe_t, probe_m
 
     row = 0
     for base, n in zip(bases, counts):
         inputs[row:row + n] = torch.load(base + '.inputs.pt', weights_only=True)
         targets[row:row + n] = torch.load(base + '.targets.pt', weights_only=True)
-        masks[row:row + n] = torch.load(base + '.mask.pt', weights_only=True)
+        if not ones_mask:
+            masks[row:row + n] = torch.load(base + '.mask.pt', weights_only=True)
         row += n
 
     if device:
         inputs = inputs.to(device)
         targets = targets.to(device)
-        masks = masks.to(device)
+        if not ones_mask:
+            masks = masks.to(device)
 
     print(f'  Loaded {len(batch_files)} batch(es), {inputs.shape[0]} samples total '
           f'from {os.path.basename(save_prefix)}_*')
