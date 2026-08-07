@@ -58,7 +58,10 @@ def _worker(args):
         buckets = bucketer._compute_buckets_global_direct(board, buckets, street)
     else:
         from deepstack.buckets import coverage_modes
-        if scheme == 'rank':
+        if scheme == 'perboard':
+            from deepstack.buckets import perboard as _pb
+            buckets = _pb.perboard_kmeans_buckets(board, bucketer.BUCKET_COUNT)
+        elif scheme == 'rank':
             buckets = coverage_modes.rank_buckets(board, bucketer.BUCKET_COUNT)
         else:
             buckets = coverage_modes.balanced_buckets(
@@ -73,7 +76,7 @@ def main():
     p.add_argument('--street', choices=sorted(_STREETS), required=True)
     p.add_argument('--workers', type=int, default=max(1, min(6, (os.cpu_count() or 2) - 2)))
     p.add_argument('--force', action='store_true')
-    p.add_argument('--scheme', default='global', choices=('global', 'rank', 'balanced'),
+    p.add_argument('--scheme', default='global', choices=('global', 'rank', 'balanced', 'perboard'),
                    help='Assignment scheme the table encodes. Tables are '
                         'per-scheme: rows built under one scheme are '
                         'meaningless under another.')

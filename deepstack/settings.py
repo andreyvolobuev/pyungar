@@ -149,7 +149,11 @@ def apply_cfr_iter_overrides(spec) -> None:
 # ---------------------------------------------------------------------------
 # Neural network architecture
 # ---------------------------------------------------------------------------
-bucket_count = 1000
+# One switch for the bucket count, read by the table builder, the bucketize
+# step, training and inference alike. Data bucketized at one count and a
+# network built for another produce shapes that do not even match, so a
+# single source of truth is the only safe arrangement.
+bucket_count = int(os.environ.get('DEEPSTACK_BUCKET_COUNT', 1000))
 aux_bucket_count = 169
 
 # How turn/flop hands are ASSIGNED to those buckets. One switch, read by both
@@ -168,7 +172,7 @@ aux_bucket_count = 169
 # River (per-board k-means) and preflop (169 fixed hand types) are unaffected:
 # neither feeds a cross-board value network.
 bucket_scheme = os.environ.get('DEEPSTACK_BUCKET_SCHEME', 'global')
-bucket_schemes = ('global', 'rank', 'balanced')
+bucket_schemes = ('global', 'rank', 'balanced', 'perboard')
 nn_hidden_layers = 7
 nn_hidden_size = 500
 
