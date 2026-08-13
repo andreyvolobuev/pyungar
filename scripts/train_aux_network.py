@@ -34,14 +34,25 @@ def main():
                         help=f'Batch size (default: {settings.train_batch_size})')
     parser.add_argument('--lr', type=float, default=settings.learning_rate,
                         help=f'Learning rate (default: {settings.learning_rate})')
+    parser.add_argument('--tag', type=str, default=None,
+                        help='Suffix for ALL output files (models + CSV log) '
+                             'so parallel runs do not clobber each other.')
+    parser.add_argument('--data-dir', default=settings.train_data_directory,
+                        help='Directory with preflop_train_* data '
+                             f'(default: {settings.train_data_directory})')
+    parser.add_argument('--grad-clip', type=float, default=0.0,
+                        help='Clip gradient norm (0 = off).')
     args = parser.parse_args()
 
     train(
         street=settings.PREFLOP,
+        data_dir=args.data_dir,
         epoch_count=args.epochs,
         batch_size=args.batch_size,
         lr=args.lr,
         bucket_count=settings.aux_bucket_count,
+        tag=args.tag,
+        grad_clip=args.grad_clip,
     )
 
 

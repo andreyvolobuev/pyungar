@@ -30,14 +30,32 @@ def main():
     parser.add_argument('--tag', type=str, default=None,
                         help='Suffix for ALL output files (models + CSV log) so '
                              'parallel runs do not clobber each other.')
+    parser.add_argument('--data-dir', default=settings.train_data_directory,
+                        help='Directory with flop_train_* data '
+                             f'(default: {settings.train_data_directory})')
+    parser.add_argument('--raw', action='store_true',
+                        help='Stream flop_train_*.raw.pt and bucketize per '
+                             'mini-batch (RawBucketDataset) instead of '
+                             'loading pre-materialized tensors — the flop '
+                             'corpus is only present locally as raw chunks.')
+    parser.add_argument('--grad-clip', type=float, default=0.0,
+                        help='Clip gradient norm (0 = off). The turn run '
+                             'measured heavy-tailed CFV targets blowing up '
+                             'steps without it; same data source here.')
+    parser.add_argument('--init-from', default=None,
+                        help='Warm-start weights from a checkpoint.')
     args = parser.parse_args()
 
     train(
         street=settings.FLOP,
+        data_dir=args.data_dir,
         epoch_count=args.epochs,
         batch_size=args.batch_size,
         lr=args.lr,
         tag=args.tag,
+        use_raw=args.raw,
+        grad_clip=args.grad_clip,
+        init_from=args.init_from,
     )
 
 
