@@ -114,6 +114,15 @@ python scripts/run_web_ui.py                         # UI, :8080
 PYTHONPATH=. venv/bin/python bench/abstraction_floor.py --street turn \
     --samples 400 --schemes baseline,rank1000,balanced1000
 
+# THE net quality number: card-space error of a checkpoint on held-out raw
+# samples (floor / TOTAL / range-weighted wTOTAL — judge by wTOTAL; bucket
+# valid loss mis-ranked the winner twice). 'a.pt+b.pt' scores an ensemble;
+# --all-files scores a scratch dir of freshly generated samples, the only
+# data held out w.r.t. nets trained before the split was frozen.
+PYTHONPATH=. DEEPSTACK_DEVICE=cpu venv/bin/python bench/net_error.py \
+    --street turn --samples 400 \
+    --config old:data/models/turn_value_net.pt:global:1000
+
 # Fixed strategy battery: range-weighted action frequencies at 6 spots,
 # with audit-derived anchors. Seconds, not hands — head-to-head chip results
 # at laptop hand counts are noise.
