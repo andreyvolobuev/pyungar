@@ -194,8 +194,25 @@ class HumanPlayer:
         opp_bet = bets[1] if current_player == 1 else bets[0]
         to_call = opp_bet - my_bet
 
+        # Same no-limit raise rules the bot plays under (tree_builder /
+        # hand_replay): the minimum raise increment is the last FULL raise
+        # size, and a short all-in does not reopen the betting for a player
+        # who already acted since the last full raise.
+        lfrs = (settings.big_blind if last_full_raise_size is None
+                else last_full_raise_size)
+        acted = ([False, False] if acted_since_last_full_raise is None
+                 else list(acted_since_last_full_raise))
+        my_idx = 0 if current_player == 1 else 1
+        raise_reopened = not (to_call > 0 and acted[my_idx])
+        min_raise_to = opp_bet + max(lfrs, settings.big_blind)
+
         print(f'  To call: {to_call:.0f} chips')
-        print(f'  Options: (f)old, (c)all/check, (r)aise <amount>')
+        if raise_reopened:
+            print(f'  Options: (f)old, (c)all/check, (r)aise <amount> '
+                  f'(min raise to {min(min_raise_to, settings.stack):.0f})')
+        else:
+            print(f'  Options: (f)old, (c)all/check '
+                  f'(betting not reopened — no raise)')
 
         while True:
             raw = input('  Your action: ').strip().lower()
@@ -204,14 +221,23 @@ class HumanPlayer:
             elif raw == 'c':
                 return {'action': 'call'}
             elif raw.startswith('r'):
+                if not raise_reopened:
+                    print('  You already acted and the last raise was short '
+                          '— call or fold only.')
+                    continue
                 try:
                     amount = int(raw[1:].strip())
-                    if amount <= opp_bet:
-                        min_raise = opp_bet + max(opp_bet - my_bet, settings.big_blind)
-                        print(f'  Raise must be at least {min_raise:.0f}')
-                        continue
                     if amount > settings.stack:
                         amount = settings.stack
+                    # All-in for less than a min-raise is always allowed.
+                    if amount < min_raise_to and amount < settings.stack:
+                        print(f'  Raise must be to at least {min_raise_to:.0f} '
+                              f'(or all-in {settings.stack})')
+                        continue
+                    if amount <= opp_bet:
+                        print(f'  Raise must exceed the opponent bet '
+                              f'{opp_bet:.0f}')
+                        continue
                     return {'action': 'raise', 'raise_amount': amount}
                 except ValueError:
                     print('  Usage: r <amount> (e.g. r500)')
@@ -259,6 +285,15 @@ def run_hand(player1, player2, hand_number: int = 0,
                   f'P2={game.bets[Players.P2]:.0f}')
 
         cp = game.current_player
+
+        # Both stacks are in: nothing left to decide, run the board out
+        # without prompting anyone (a solve here is wasted work, and a human
+        # was previously asked to "act" street after street).
+        if (game.bets[Players.P1] >= settings.stack
+                and game.bets[Players.P2] >= settings.stack):
+            game.apply_action({'action': 'call'})
+            continue
+
         bets_list = [game.bets[Players.P1], game.bets[Players.P2]]
 
         action = players[cp].act(
@@ -322,9 +357,12 @@ def run_match(player1, player2, num_hands: int = 100,
 
     for h in range(num_hands):
         if alternate and h % 2 == 1:
+            # player1 sits in seat P2 this hand, so their profit is the
+            # SECOND value. Hands are zero-sum, so subtracting (the old code)
+            # was exactly crediting each player with the opponent's result.
             p1_profit, p2_profit = run_hand(player2, player1, h, verbose)
-            total_p1 -= p2_profit
-            total_p2 -= p1_profit
+            total_p1 += p2_profit
+            total_p2 += p1_profit
         else:
             p1_profit, p2_profit = run_hand(player1, player2, h, verbose)
             total_p1 += p1_profit
@@ -342,6 +380,7 @@ def run_match(player1, player2, num_hands: int = 100,
     print(f'  Player 2: {total_p2:+.0f} chips')
     avg_bb = total_p1 / (num_hands * settings.big_blind) * 1000
     print(f'  P1 win rate: {avg_bb:+.1f} mBB/hand')
+    return total_p1, total_p2
 
 
 def main():
