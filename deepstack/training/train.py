@@ -140,7 +140,8 @@ def train(street: int, data_dir: str = settings.train_data_directory,
           tag: str = None,
           use_raw: bool = False,
           ones_mask: bool = False,
-          grad_clip: float = 0.0):
+          grad_clip: float = 0.0,
+          weight_decay: float = 0.0):
     """Train a value network for the given street.
 
     Args:
@@ -277,7 +278,12 @@ def train(street: int, data_dir: str = settings.train_data_directory,
         network.load_state_dict(state)
         print(f'Warm-started weights from {init_from}')
     criterion = MaskedHuberLoss()
-    optimizer = optim.Adam(network.parameters(), lr=lr)
+    # weight_decay: the flop net memorizes its targets' turn-NN noise
+    # (train 0.025 vs valid 0.098 masked Huber) — decay is the one
+    # regularizer this architecture has room for (no dropout/batchnorm by
+    # paper spec). Default 0 keeps every existing recipe byte-identical.
+    optimizer = optim.Adam(network.parameters(), lr=lr,
+                           weight_decay=weight_decay)
 
     scheduler = optim.lr_scheduler.MultiStepLR(
         optimizer, milestones=[settings.lr_drop_epoch], gamma=settings.lr_drop_factor)

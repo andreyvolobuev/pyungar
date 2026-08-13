@@ -44,6 +44,10 @@ def main():
                              'steps without it; same data source here.')
     parser.add_argument('--init-from', default=None,
                         help='Warm-start weights from a checkpoint.')
+    parser.add_argument('--weight-decay', type=float, default=0.0,
+                        help='Adam weight decay (0 = off). The measured flop '
+                             'failure is memorized target noise: train 0.025 '
+                             'vs valid 0.098.')
     args = parser.parse_args()
 
     train(
@@ -56,6 +60,7 @@ def main():
         use_raw=args.raw,
         grad_clip=args.grad_clip,
         init_from=args.init_from,
+        weight_decay=args.weight_decay,
     )
 
 
