@@ -25,6 +25,7 @@ from deepstack.settings import Players, Actions
 from deepstack.cards import card_tools
 from deepstack.solver.tree_builder import Node
 from deepstack.play.player import DeepStackPlayer
+from deepstack.solver.continual_resolving import MidHandResumeError
 
 
 ACPC_CARD_RANKS = '23456789TJQKA'
@@ -223,6 +224,7 @@ class ACPCClient:
         self.player = player
         self.sock: socket.socket = None
         self.last_hand_number = -1
+        self.skip_hand_number = None
 
     def connect(self):
         """Connect to the ACPC dealer server."""
@@ -280,15 +282,30 @@ class ACPCClient:
                     print('  All-in, no action needed')
                     continue
 
-                action = self.player.act(
-                    board=state['board'],
-                    bets=state['bets'],
-                    street=state['street'],
-                    current_player=state['our_player'],
-                    num_actions_this_round=state['num_actions_this_round'],
-                    last_full_raise_size=state['last_full_raise_size'],
-                    acted_since_last_full_raise=state[
-                        'acted_since_last_full_raise'])
+                if parsed['hand_number'] == self.skip_hand_number:
+                    print('  Skipping rest of resumed hand: check/call')
+                    self._send(f'{msg}:c')
+                    continue
+
+                try:
+                    action = self.player.act(
+                        board=state['board'],
+                        bets=state['bets'],
+                        street=state['street'],
+                        current_player=state['our_player'],
+                        num_actions_this_round=state['num_actions_this_round'],
+                        last_full_raise_size=state['last_full_raise_size'],
+                        acted_since_last_full_raise=state[
+                            'acted_since_last_full_raise'])
+                except MidHandResumeError as exc:
+                    # Joined mid-hand: per-hand solver state never existed.
+                    # Check/call is always legal in ACPC; play it out rather
+                    # than crashing the client off the table.
+                    print(f'  Mid-hand resume ({exc}); '
+                          f'check/call through this hand')
+                    self.skip_hand_number = parsed['hand_number']
+                    self._send(f'{msg}:c')
+                    continue
 
                 acpc_action = action_to_acpc(action)
                 response = f'{msg}:{acpc_action}'
