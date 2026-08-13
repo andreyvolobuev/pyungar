@@ -119,9 +119,13 @@ def main():
         if scheme not in settings.bucket_schemes:
             raise SystemExit(f'{label}: unknown scheme {scheme!r} '
                              f'(one of {settings.bucket_schemes})')
-        if not os.path.exists(ckpt):
-            raise SystemExit(f'{label}: no checkpoint at {ckpt}')
-        configs.append((label, ckpt, scheme, k))
+        # 'a.pt+b.pt' scores an output-averaged ENSEMBLE (not weight
+        # averaging — different seeds live in different basins).
+        ckpts = ckpt.split('+')
+        for c in ckpts:
+            if not os.path.exists(c):
+                raise SystemExit(f'{label}: no checkpoint at {c}')
+        configs.append((label, ckpts, scheme, k))
     for _label, _ckpt, scheme, k in configs:
         _check_table(street, scheme, k)
 
@@ -144,13 +148,22 @@ def main():
     original = (settings.bucket_scheme, settings.bucket_count)
     rows = []
     try:
-        for label, ckpt, scheme, k in configs:
+        for label, ckpts, scheme, k in configs:
             _activate(scheme, k)
-            net = net_builder.build_net(k)
-            state = torch.load(ckpt, map_location=settings.device,
-                               weights_only=True)
-            net.load_state_dict(state['model_state_dict'])
-            net.to(settings.device).eval()
+            members = []
+            for ckpt in ckpts:
+                member = net_builder.build_net(k)
+                state = torch.load(ckpt, map_location=settings.device,
+                                   weights_only=True)
+                member.load_state_dict(state['model_state_dict'])
+                member.to(settings.device).eval()
+                members.append(member)
+
+            def net(x, _members=members):
+                out = _members[0](x)
+                for m in _members[1:]:
+                    out = out + m(x)
+                return out / len(_members)
 
             convs = {}
             floor = net_err = total = wfloor = wtotal = 0.0
