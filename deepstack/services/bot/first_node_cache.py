@@ -33,6 +33,11 @@ def first_node_cache_key(models_fingerprint: str) -> str:
         'small_blind': settings.small_blind,
         'big_blind': settings.big_blind,
         'bucket_count': settings.bucket_count,
+        # Assignments mean nothing across schemes: the cached bucket-space
+        # chance tables are expanded through get_boundary_bucketing at LOAD
+        # time, so a solve made under one scheme must never be read back
+        # under another.
+        'bucket_scheme': settings.bucket_scheme,
         'aux_bucket_count': settings.aux_bucket_count,
         'bet_sizing_first': list(settings.bet_sizing_first_action.get(settings.PREFLOP, [])),
         'bet_sizing_second': list(settings.bet_sizing_second_action.get(settings.PREFLOP, [])),

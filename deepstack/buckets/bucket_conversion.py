@@ -68,11 +68,6 @@ class BucketConversion:
             return
 
         buckets = bucketer.compute_buckets(board)
-        if self.bucket_count != int(buckets[buckets >= 0].max().item()) + 1 and board.numel() == 0:
-            # Preflop auxiliary network uses 169 buckets; regular post-flop uses 1000.
-            # The preflop bucketer already produces 169 strategic classes.
-            pass
-
         range_matrix = torch.zeros(
             HC, self.bucket_count, dtype=settings.dtype, device=settings.device)
 

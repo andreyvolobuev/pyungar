@@ -421,6 +421,12 @@ def _save_checkpoint(network, street, name_stem, epoch, valid_loss,
         'epoch': epoch,
         'valid_loss': valid_loss,
         'street': street,
+        # What the training data's bucket indices MEANT. Inference under a
+        # different scheme/count produces well-formed nonsense with no error
+        # anywhere, so ValueNn verifies these at load. Preflop (aux) data is
+        # 169 fixed hand types — scheme-independent by construction.
+        'bucket_scheme': settings.bucket_scheme,
+        'bucket_count': getattr(network, 'bucket_count', None),
     }
 
     if suffix:

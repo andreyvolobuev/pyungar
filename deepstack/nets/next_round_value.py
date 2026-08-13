@@ -83,6 +83,11 @@ def _load_disk_cache(board_key):
         return None
     if d.get('version') != _CACHE_FORMAT_VERSION or d.get('bucket_count') != BC:
         return None
+    # The stored rows are ASSIGNMENTS, which only mean anything under the
+    # scheme that produced them. Old payloads carry no scheme field; treat
+    # them as 'global' (everything on disk before the field existed was).
+    if d.get('bucket_scheme', 'global') != bucketer.current_scheme():
+        return None
     street = _next_board_street(d['next_boards'])
     if d.get('centroids_fp') != _centroids_fingerprint(street):
         return None
@@ -109,6 +114,7 @@ def _persist_disk_cache(board_key, entry):
     payload = {
         'version': _CACHE_FORMAT_VERSION,
         'bucket_count': BC,
+        'bucket_scheme': bucketer.current_scheme(),
         'centroids_fp': fingerprint,
         'next_boards': entry['next_boards'].cpu(),
         'buckets': buckets.to(torch.int16).cpu(),

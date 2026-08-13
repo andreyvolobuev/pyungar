@@ -38,6 +38,7 @@ class ValueNn:
         self.net: nn.Module = net_builder.build_net(self.bucket_count)
         checkpoint = torch.load(model_path, map_location=settings.device,
                                 weights_only=True)
+        self._check_bucket_scheme(checkpoint, model_path, street)
         self.net.load_state_dict(checkpoint['model_state_dict'])
         self.net.to(settings.device)
         self.net.eval()
@@ -50,6 +51,36 @@ class ValueNn:
 
         info = {k: v for k, v in checkpoint.items() if k != 'model_state_dict'}
         print(f"Loaded value network for street {street}: {info}")
+
+    def _check_bucket_scheme(self, checkpoint: dict, model_path: str,
+                             street: int):
+        """Refuse a checkpoint whose bucket indices mean different hands.
+
+        Data bucketized under one scheme and inference run under another
+        produces well-formed, completely meaningless output with no error
+        anywhere (CLAUDE.md), so this is the one place the mismatch can be
+        caught. Checkpoints older than the stamp are assumed 'global' —
+        everything trained before the field existed was. Preflop (aux) uses
+        169 fixed hand types and is scheme-independent.
+        """
+        if street == settings.PREFLOP:
+            return
+        trained_scheme = checkpoint.get('bucket_scheme', 'global')
+        active_scheme = settings.bucket_scheme
+        if trained_scheme != active_scheme:
+            raise RuntimeError(
+                f'{model_path} was trained under bucket scheme '
+                f'{trained_scheme!r} but settings.bucket_scheme is '
+                f'{active_scheme!r}. The bucket indices mean different hand '
+                f'sets, so every prediction would be silent garbage. Set '
+                f'DEEPSTACK_BUCKET_SCHEME={trained_scheme} or load a '
+                f'checkpoint trained under {active_scheme!r}.')
+        trained_count = checkpoint.get('bucket_count')
+        if trained_count is not None and trained_count != self.bucket_count:
+            raise RuntimeError(
+                f'{model_path} was trained with bucket_count='
+                f'{trained_count} but inference is configured for '
+                f'{self.bucket_count}. Set DEEPSTACK_BUCKET_COUNT to match.')
 
     @staticmethod
     def _can_compile() -> bool:
