@@ -306,9 +306,14 @@ def _compute_buckets_global(board: torch.Tensor, buckets: torch.Tensor,
     Uses the persisted canonical bucket table when available (O(1) lookup,
     built by scripts/build_bucket_tables.py); otherwise computes the equity
     CDF features directly (slow path, ~0.3s per turn board)."""
-    looked_up = _table_lookup(board, street, buckets)
-    if looked_up is not None:
-        return looked_up
+    # The persisted table stores CDF-feature assignments. With blocker
+    # features switched on the table would silently win over the blocker
+    # assignment (the direct path's dim guard never fires because features
+    # are never built), so the table must be bypassed for that experiment.
+    if not int(os.environ.get('DEEPSTACK_BLOCKER_FEATS', '0')):
+        looked_up = _table_lookup(board, street, buckets)
+        if looked_up is not None:
+            return looked_up
     return _compute_buckets_global_direct(board, buckets, street)
 
 
@@ -320,7 +325,7 @@ def _compute_buckets_global_direct(board: torch.Tensor, buckets: torch.Tensor,
     if len(valid_idx) == 0:
         return buckets
 
-    cdfs = _build_strength_cdfs(board, valid_idx)
+    cdfs = build_features(board, valid_idx)
     centroids = load_centroids(street)
     if centroids.shape[1] != cdfs.shape[1]:
         raise ValueError(
@@ -401,7 +406,7 @@ def fit_global_buckets(street: int, n_boards: int = 200,
         valid_idx = np.where(mask_np > 0)[0]
         if len(valid_idx) == 0:
             continue
-        feats.append(_build_strength_cdfs(b, valid_idx))
+        feats.append(build_features(b, valid_idx))
         if verbose and (i + 1) % 20 == 0:
             print(f'  [{i + 1}/{len(boards)}] boards featurized', flush=True)
 
@@ -426,6 +431,43 @@ def fit_global_buckets(street: int, n_boards: int = 200,
             print(f'  saved centroids {centroids.shape} -> {path}', flush=True)
     return centroids
 
+
+
+def _blocker_feats(board: torch.Tensor, valid_indices: np.ndarray) -> np.ndarray:
+    """How much of each strength decile of the opponent range a hand removes.
+
+    Hands with IDENTICAL equity CDFs still differ in counterfactual value —
+    measured: their true CFVs spread by 0.0468 of the pot at the median, which
+    is the same order as the entire bucketing floor. The difference is card
+    removal: holding two cards deletes part of the opponent's range, and
+    deleting strong hands is worth more than deleting weak ones. The CDF
+    features cannot see this, so no number of buckets separates such hands.
+    """
+    strengths = evaluator.batch_hand_strength(board).detach().cpu().numpy()
+    mask = card_tools.get_possible_hand_indexes(board).cpu().numpy() > 0
+    opp = np.where(mask)[0]
+    decile = np.clip((strengths[opp] * 10).astype(np.int64), 0, 9)
+    hands = card_tools.get_hand_cards_tensor().numpy()
+    out = np.zeros((len(valid_indices), 10), dtype=np.float32)
+    o1, o2 = hands[opp, 0], hands[opp, 1]
+    for i, h in enumerate(valid_indices):
+        c1, c2 = hands[h]
+        blocked = (o1 == c1) | (o2 == c1) | (o1 == c2) | (o2 == c2)
+        for d in range(10):
+            out[i, d] = blocked[decile == d].sum()
+    peak = out.max()
+    return out / peak if peak > 0 else out
+
+
+def build_features(board: torch.Tensor, valid_indices: np.ndarray,
+                   with_blockers: bool = None) -> np.ndarray:
+    """Clustering features: equity CDF, optionally plus the blocker signature."""
+    if with_blockers is None:
+        with_blockers = bool(int(os.environ.get('DEEPSTACK_BLOCKER_FEATS', '0')))
+    cdf = _build_strength_cdfs(board, valid_indices)
+    if not with_blockers:
+        return cdf
+    return np.hstack([cdf, _blocker_feats(board, valid_indices) * 0.5]).astype(np.float32)
 
 
 def _build_strength_cdfs(board: torch.Tensor, valid_indices: np.ndarray,
