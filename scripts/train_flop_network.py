@@ -48,6 +48,11 @@ def main():
                         help='Adam weight decay (0 = off). The measured flop '
                              'failure is memorized target noise: train 0.025 '
                              'vs valid 0.098.')
+    parser.add_argument('--save-every', type=int, default=settings.save_epoch,
+                        help='Checkpoint every N epochs. Card-space winners '
+                             'have consistently been EARLY epochs (v3 best at '
+                             '19, b3_v12 at 14), so dense early checkpoints '
+                             'are what the post-hoc selection feeds on.')
     args = parser.parse_args()
 
     train(
@@ -61,6 +66,7 @@ def main():
         grad_clip=args.grad_clip,
         init_from=args.init_from,
         weight_decay=args.weight_decay,
+        save_every=args.save_every,
     )
 
 
