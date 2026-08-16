@@ -35,11 +35,17 @@ class ValueNn:
                 f"No trained model found for street {street} at {model_path}. "
                 f"Train the model first using scripts/train.py.")
 
-        self.net: nn.Module = net_builder.build_net(self.bucket_count)
         checkpoint = torch.load(model_path, map_location=settings.device,
                                 weights_only=True)
         self._check_bucket_scheme(checkpoint, model_path, street)
-        self.net.load_state_dict(checkpoint['model_state_dict'])
+        if 'ensemble_state_dicts' in checkpoint:
+            # Output-averaged ensemble packaged as one file; every consumer
+            # keeps calling get_value and sees the member mean.
+            self.net: nn.Module = net_builder.build_ensemble_net(
+                self.bucket_count, checkpoint['ensemble_state_dicts'])
+        else:
+            self.net = net_builder.build_net(self.bucket_count)
+            self.net.load_state_dict(checkpoint['model_state_dict'])
         self.net.to(settings.device)
         self.net.eval()
 
@@ -49,7 +55,10 @@ class ValueNn:
             except Exception as e:
                 print(f"torch.compile unavailable, using eager mode: {e}")
 
-        info = {k: v for k, v in checkpoint.items() if k != 'model_state_dict'}
+        info = {k: v for k, v in checkpoint.items()
+                if k not in ('model_state_dict', 'ensemble_state_dicts')}
+        if 'ensemble_state_dicts' in checkpoint:
+            info['ensemble_members'] = len(checkpoint['ensemble_state_dicts'])
         print(f"Loaded value network for street {street}: {info}")
 
     def _check_bucket_scheme(self, checkpoint: dict, model_path: str,

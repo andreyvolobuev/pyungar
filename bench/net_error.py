@@ -152,12 +152,20 @@ def main():
             _activate(scheme, k)
             members = []
             for ckpt in ckpts:
-                member = net_builder.build_net(k)
                 state = torch.load(ckpt, map_location=settings.device,
                                    weights_only=True)
-                member.load_state_dict(state['model_state_dict'])
-                member.to(settings.device).eval()
-                members.append(member)
+                # A packaged ensemble file contributes ALL its members.
+                dicts = state.get('ensemble_state_dicts',
+                                  [state['model_state_dict']]
+                                  if 'model_state_dict' in state else None)
+                if dicts is None:
+                    raise SystemExit(f'{ckpt}: neither model_state_dict nor '
+                                     f'ensemble_state_dicts present')
+                for d in dicts:
+                    member = net_builder.build_net(k)
+                    member.load_state_dict(d)
+                    member.to(settings.device).eval()
+                    members.append(member)
 
             def net(x, _members=members):
                 out = _members[0](x)

@@ -108,3 +108,38 @@ def build_net(bucket_count: int = BUCKET_COUNT) -> DeepStackNet:
     )
     return net.to(settings.device)
 
+
+class EnsembleNet(nn.Module):
+    """Output-average of independently trained value nets.
+
+    Works only for members of comparable strength: averaging with a weaker
+    member measurably DILUTES the best one (every mixed-strength ensemble
+    tried lost to its best member), while four near-equal flop checkpoints
+    cut the range-weighted card-space error 13% on both eval sets. Each
+    member ends in its own ZeroSumLayer, and the zero-sum property survives
+    the mean: dot(mean_i y_i, r) = mean_i dot(y_i, r) = 0.
+    """
+
+    def __init__(self, members):
+        super().__init__()
+        self.members = nn.ModuleList(members)
+        self.bucket_count = members[0].bucket_count
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.members[0](x)
+        for member in self.members[1:]:
+            out = out + member(x)
+        return out / len(self.members)
+
+
+def build_ensemble_net(bucket_count: int, state_dicts: list) -> EnsembleNet:
+    """Assemble an EnsembleNet from a list of member state dicts."""
+    if not state_dicts:
+        raise ValueError('ensemble checkpoint holds no member state dicts')
+    members = []
+    for state in state_dicts:
+        member = build_net(bucket_count=bucket_count)
+        member.load_state_dict(state)
+        members.append(member)
+    return EnsembleNet(members).to(settings.device)
+
